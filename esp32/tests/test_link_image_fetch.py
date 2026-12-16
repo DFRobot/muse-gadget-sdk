@@ -18,9 +18,13 @@ import os
 import shutil
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # its helpers, also when run from esp32/ as tests.<module>
+from host_child import run_child  # noqa: E402 (macOS's pipe deadlock on a driver's input: host_child.py)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,7 +40,7 @@ def _cc_command() -> list[str]:
 def _sanitizer_flags(cc: list[str], tmp: Path) -> list[str]:
     probe = tmp / "asan_probe"
     flags = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-    proc = subprocess.run(
+    proc = run_child(
         [
             *cc,
             "-x",
@@ -62,12 +66,30 @@ def _sanitizer_flags(cc: list[str], tmp: Path) -> list[str]:
     return flags if run.returncode == 0 else []
 
 
+def _pattern_init_flags(cc: list[str], tmp: Path) -> list[str]:
+    # Uninitialised locals get a nonzero pattern, so an object the code
+    # forgets to clear (the JPEG decoder's) never happens to read as zero.
+    flags = ["-ftrivial-auto-var-init=pattern"]
+    proc = run_child(
+        [*cc, "-x", "c", "-std=c11", *flags, "-o", str(tmp / "pattern_probe"), "-"],
+        input=b"int main(void) { return 0; }\n",
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    return flags if proc.returncode == 0 else []
+
+
 class LinkImageFetchHarnessTest(unittest.TestCase):
-    def test_redirect_scheme_lock_and_deadline(self) -> None:
+    def run_harness(self, spiram: bool) -> None:
         cc = _cc_command()
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             binary = tmp / "link_image_fetch_harness"
+            wrapped_source = tmp / "image_fetch.c"
+            wrapped_source.write_text(
+                '#include "image_fetch_alloc.h"\n'
+                f'#include "{ROOT / "main" / "image_fetch.c"}"\n'
+            )
             sanitizer_flags = _sanitizer_flags(cc, tmp)
             compile_cmd = [
                 *cc,
@@ -81,8 +103,11 @@ class LinkImageFetchHarnessTest(unittest.TestCase):
                 "-g",
                 "-O1",
                 *sanitizer_flags,
+                *_pattern_init_flags(cc, tmp),
                 "-DLINK_FAKE_CUSTOM_TASKS",
                 "-DLINK_FAKE_CUSTOM_HEAP_CAPS",
+                f"-DCONFIG_SPIRAM={int(spiram)}",
+                "-DCONFIG_HOMEHUB_LED_BACKEND_RETERMINAL_IT8951=1",
                 "-I",
                 str(ROOT / "tests" / "image_fetch_fakes"),
                 "-I",
@@ -90,7 +115,7 @@ class LinkImageFetchHarnessTest(unittest.TestCase):
                 "-I",
                 str(ROOT / "main"),
                 str(ROOT / "tests" / "link_image_fetch_harness.c"),
-                str(ROOT / "main" / "image_fetch.c"),
+                str(wrapped_source),
                 "-o",
                 str(binary),
             ]
@@ -124,6 +149,12 @@ class LinkImageFetchHarnessTest(unittest.TestCase):
                 0,
                 msg=run_proc.stdout + run_proc.stderr,
             )
+
+    def test_downloads_and_memory_without_psram(self) -> None:
+        self.run_harness(False)
+
+    def test_downloads_and_memory_with_psram(self) -> None:
+        self.run_harness(True)
 
 
 if __name__ == "__main__":

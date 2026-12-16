@@ -1,14 +1,32 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 /* UNIHIKER K10 N16R8. Hardware sources:
  * DFRobot K10 schematic (V1.2 download), pages 1/3/5/6;
  * DFRobot/framework-arduinounihiker: libraries/unihiker_k10/src,
  * libraries/TFT_eSPI/User_Setup.h, variants/unihiker_k10/pins_arduino.h.
  * XL9535 @ 0x20: P00 backlight, P01 camera reset, P02 B, P14 A.
  * ES7243E stereo ADC + NS4168 amplifier, no touch controller.
- * ESP-IDF 6.0.1 port, using the same display adapter as board_aipi.c.
+ * ESP-IDF v6.0.3 port, using the same display adapter as board_aipi.c.
  */
 #include <math.h>
+#include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "driver/i2s_std.h"
+#include "driver/rtc_io.h"
 #include "driver/spi_master.h"
 #include "driver/usb_serial_jtag.h"
 #include "esp_check.h"
@@ -24,12 +42,9 @@
 #include "led_strip.h"
 #include "muse_audio.h"
 #include "muse_board.h"
+#include "muse_lvgl_hold.h"   /* every pause bounded (muse_lvgl_hold.h) */
 #include "muse_link.h"
 #include "muse_mem.h"
-#include "sensors/k10_sensors.h"
-#if CONFIG_MUSE_K10_CAMERA
-#include "camera/k10_camera.h"
-#endif
 
 static const char *TAG = "k10";
 static i2c_master_bus_handle_t s_i2c;
@@ -38,7 +53,7 @@ static esp_lcd_panel_handle_t s_panel;
 static led_strip_handle_t s_rgb;
 static i2s_chan_handle_t s_tx, s_rx;
 static SemaphoreHandle_t s_io_lock;
-static uint16_t s_outputs = 0x0002;
+static uint16_t s_outputs; /* Hold the unused camera in reset. */
 
 static esp_err_t io_write(uint8_t reg, uint16_t value)
 {
@@ -56,17 +71,6 @@ static void set_brightness(int pct)
     if (err != ESP_OK) ESP_LOGW(TAG, "backlight: %s", esp_err_to_name(err));
 }
 
-#if CONFIG_MUSE_K10_CAMERA
-static esp_err_t camera_reset(bool released)
-{
-    xSemaphoreTake(s_io_lock, portMAX_DELAY);
-    s_outputs = (s_outputs & ~2u) | (released ? 2u : 0u);
-    esp_err_t err = io_write(2, s_outputs);
-    xSemaphoreGive(s_io_lock);
-    return err;
-}
-#endif
-
 static void rgb_task(void *arg)
 {
     (void)arg;
@@ -80,10 +84,6 @@ static void rgb_task(void *arg)
         } else if (mode == MUSE_MODE_ERROR || link == MUSE_LINK_ERROR) {
             r = 40; pulse = true;
         } else if (link == MUSE_LINK_ONLINE) {
-#if CONFIG_MUSE_K10_CAMERA
-            if (k10_camera_active()) { r = 30; b = 30; pulse = true; }
-            else
-#endif
             if (mode == MUSE_MODE_LISTENING) { b = 40; }
             else if (mode == MUSE_MODE_THINKING) { r = 24; b = 36; pulse = true; }
             else { g = 20; }
@@ -94,7 +94,10 @@ static void rgb_task(void *arg)
         } else {
             r = 36; g = 12; pulse = true;
         }
-        float level = pulse ? 0.15f + 0.85f * (1.0f + sinf(esp_timer_get_time() / 250000.0f)) / 2.0f : 1.0f;
+        /* Wrap to one 2*pi*250 ms period first: a float of the raw uptime
+         * loses the sub-second steps after a few weeks. */
+        float phase = (float)(esp_timer_get_time() % 1570796) / 250000.0f;
+        float level = pulse ? 0.15f + 0.85f * (1.0f + sinf(phase)) / 2.0f : 1.0f;
         for (int i = 0; i < 3; ++i) led_strip_set_pixel(s_rgb, i, r * level, g * level, b * level);
         led_strip_refresh(s_rgb);
         vTaskDelay(pdMS_TO_TICKS(60));
@@ -103,6 +106,9 @@ static void rgb_task(void *arg)
 
 static esp_err_t init(void)
 {
+    /* A BOOT wake (power_off) leaves GPIO0 as an RTC IO; hand it back to the
+     * digital matrix before audio_init makes it the I2S bit clock. */
+    rtc_gpio_deinit(GPIO_NUM_0);
     const i2c_master_bus_config_t bus = {
         .i2c_port = I2C_NUM_0, .sda_io_num = GPIO_NUM_47, .scl_io_num = GPIO_NUM_48,
         .clk_source = I2C_CLK_SRC_DEFAULT, .glitch_ignore_cnt = 7,
@@ -126,14 +132,8 @@ static esp_err_t init(void)
     const led_strip_rmt_config_t rmt = { .clk_src = RMT_CLK_SRC_DEFAULT, .resolution_hz = 10000000 };
     ESP_RETURN_ON_ERROR(led_strip_new_rmt_device(&strip, &rmt, &s_rgb), TAG, "RGB");
     ESP_LOGI(TAG, "XL9535 ready; A=P14, B=P02; RGB GPIO46 x3");
-    k10_sensors_start(s_i2c);
-#if CONFIG_MUSE_K10_CAMERA
-    ESP_RETURN_ON_ERROR(camera_reset(false), TAG, "camera reset");
-    k10_camera_register(camera_reset);
-#endif
     /* State is initialized immediately after board init; first update comes later. */
-    /* Leave contiguous internal RAM for camera DMA descriptors and its ISR
-     * consumer task. The LED task itself does not run in interrupt context. */
+    /* The LED task does not run in interrupt context; keep its stack in PSRAM. */
     ESP_RETURN_ON_FALSE(xTaskCreateWithCaps(rgb_task, "k10_rgb", 3072, NULL, 2, NULL,
                                           MUSE_BIG_CAPS) == pdPASS,
                         ESP_ERR_NO_MEM, TAG, "RGB task");
@@ -166,8 +166,7 @@ static lv_display_t *display_start(lv_indev_t **touch)
     esp_lv_adapter_config_t adapter = ESP_LV_ADAPTER_DEFAULT_CONFIG();
     adapter.task_core_id = MUSE_UI_CORE;
     adapter.task_priority = MUSE_UI_PRIORITY;
-    /* Use the adapter's supported PSRAM stack option; its 8 KB internal
-     * stack otherwise leaves no room for camera descriptors while online. */
+    /* Use the adapter's supported PSRAM stack option to preserve internal RAM. */
     adapter.stack_in_psram = true;
     if (esp_lv_adapter_init(&adapter) != ESP_OK) return NULL;
     const esp_lv_adapter_display_config_t disp = {
@@ -186,7 +185,7 @@ static lv_display_t *display_start(lv_indev_t **touch)
 }
 
 static bool display_lock(int timeout_ms) { return esp_lv_adapter_lock(timeout_ms) == ESP_OK; }
-static void display_pause(bool pause) { if (pause) esp_lv_adapter_pause(-1); else esp_lv_adapter_resume(); }
+static void display_pause(bool pause) { if (pause) muse_lvgl_hold(MUSE_LVGL_HOLD_SCREEN, true); else muse_lvgl_hold(MUSE_LVGL_HOLD_SCREEN, false); }
 static void panel_sleep(bool sleep) { esp_lcd_panel_disp_sleep(s_panel, sleep); }
 
 /* No speaker codec: NS4168 is an I2S amplifier. Codec device applies software volume. */
@@ -267,11 +266,24 @@ static esp_err_t read_power(muse_power_t *out)
     return ESP_OK;
 }
 
+/* GPIO0 is the I2S bit clock while running and the BOOT button on the back.
+ * A and B are on the expander, which can't wake the chip, so power off hands
+ * GPIO0 back to BOOT and sleeps until it (or RESET) is pressed. */
 static esp_err_t power_off(void)
 {
     set_brightness(0);
+    if (s_panel) esp_lcd_panel_disp_on_off(s_panel, false);
     led_strip_clear(s_rgb);
-    /* Reset wakes the first-version firmware; BOOT/GPIO0 belongs to I2S. */
+    if (s_tx) (void)i2s_channel_disable(s_tx);
+    if (s_rx) (void)i2s_channel_disable(s_rx);
+    const gpio_config_t boot = {
+        .pin_bit_mask = 1ULL << GPIO_NUM_0, .mode = GPIO_MODE_INPUT, .pull_up_en = GPIO_PULLUP_ENABLE,
+    };
+    ESP_RETURN_ON_ERROR(gpio_config(&boot), TAG, "BOOT input");
+    while (gpio_get_level(GPIO_NUM_0) == 0) vTaskDelay(pdMS_TO_TICKS(20));
+    ESP_RETURN_ON_ERROR(esp_sleep_enable_ext0_wakeup(GPIO_NUM_0, 0), TAG, "BOOT wake");
+    rtc_gpio_pullup_en(GPIO_NUM_0);
+    rtc_gpio_pulldown_dis(GPIO_NUM_0);
     esp_deep_sleep_start();
     return ESP_FAIL;
 }
@@ -279,6 +291,7 @@ static esp_err_t power_off(void)
 static const muse_board_t s_board = {
     .name = "DFRobot UNIHIKER K10", .width = 240, .height = 320, .round = false,
     .touch = false, .diagonal_in = 2.8f, .talk_button = "A", .aux_button = "B",
+    .wake_button = "BOOT", /* power_off wakes on BOOT (GPIO0); B is on the expander */
     .talk_hint = { LV_ALIGN_BOTTOM_LEFT, 12, -8 }, .aux_hint = { LV_ALIGN_BOTTOM_RIGHT, -12, -8 },
     .flat_menu_hints = true, .frame_ms = 40,
     .init = init, .display_start = display_start, .display_lock = display_lock,
