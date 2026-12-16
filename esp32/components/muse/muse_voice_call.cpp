@@ -73,6 +73,12 @@
 #include "muse_voice_call.h"
 #include "muse_voice_call_core.h"
 #include "muse_voice_call_priv.h"
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+extern "C" {
+#include "muse_settings.h"
+#include "sensors/k10_sensors.h"
+}
+#endif
 
 static const char *TAG = "muse_call";
 
@@ -113,6 +119,8 @@ struct start_rec_t {
     std::atomic<uint32_t> in_from{0};   /* s_in bytes written before it: the call's audio starts here */
     std::atomic<uint32_t> press{0};     /* push-to-talk: the press that starts it */
     std::atomic<bool> ptt{false};
+    std::atomic<bool> proactive{false};
+    std::atomic<bool> followup{false};
 };
 
 /* s_status bits; the top 16 bits are the call's generation. */
@@ -203,6 +211,8 @@ static uint32_t s_gate_started, s_gate_done;  /* the start that waited for a cle
 static uint32_t s_in_read;           /* bytes taken from s_in */
 static uint32_t s_in_from;           /* the call's audio starts at this byte */
 static uint32_t s_taken_gen;         /* the newest start the session took */
+static bool s_proactive;
+static bool s_followup;
 static bool s_ptt;                   /* the newest call (started or waiting) is push-to-talk */
 static bool s_talk;                  /* held, as the session last heard */
 static uint32_t s_press;             /* the press the session last processed */
@@ -246,9 +256,13 @@ static void *big_alloc(size_t n)
 /* ---- To the voice task ---- */
 
 static void publish(void);
+static bool end_requested(void);
 
 static bool emit(muse_voice_call_ev_t type, const char *text)
 {
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    if (type == MUSE_VOICE_CALL_EV_ENDED) k10_lamp_call(false);
+#endif
     if (type == MUSE_VOICE_CALL_EV_ENDED) {
 #if CONFIG_LV_USE_SNAPSHOT
         if (!s_ptt) ESP_LOGI(TAG, "playback filtered: alternate=%u retired=%u", s_duplicate_audio, s_retired_audio);
@@ -624,13 +638,21 @@ static bool run(uint32_t acts, bool allow_stop_drain = true)
         return false;
     }
     if (acts & MUSE_VC_ACT_READY) {
-        ESP_LOGI(TAG, "call %s live after %d ms", s_call.call_id, (int)((now - s_call.start_us) / 1000));
+        /* The ids the VM gave this call (bounded): a care call can only be
+         * compared against the event's chat by these, never by its opening. */
+        ESP_LOGI(TAG, "call %s live after %d ms; session %.24s (%u), thread %.24s (%u)",
+                 s_call.call_id, (int)((now - s_call.start_us) / 1000),
+                 s_call.session_id, (unsigned)strlen(s_call.session_id),
+                 s_call.thread_id, (unsigned)strlen(s_call.thread_id));
         /* Admitting this call ended any earlier one of the account's on Muse's side. */
         if (s_cleanup.active && !s_cleanup_id) {
             cleanup_drop("replaced by this call");
         }
         muse_vc_uplink_init(&s_up);
         s_mic_len = s_mic_off = 0;
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+        k10_lamp_call(!end_requested());
+#endif
         emit(MUSE_VOICE_CALL_EV_READY, nullptr);
     }
     if (acts & MUSE_VC_ACT_ENDED) {
@@ -1050,6 +1072,12 @@ static void on_line(void *ctx, const char *line, size_t len)
     bool before = s_call.state == MUSE_VC_LIVE;
     /* In a push-to-talk call, reply captions only while Muse answers the last hold. */
     bool captions = !s_ptt || muse_vc_reply_gate_captions(s_gate);
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    if (before && ev.kind == MUSE_VC_EV_SPEECH_STARTED) k10_lamp_heard(nullptr);
+#endif
+    if (s_followup && before && ev.kind == MUSE_VC_EV_SPEECH_STARTED) {
+        emit(MUSE_VOICE_CALL_EV_INPUT_START, nullptr);
+    }
     switch (ev.kind) {
     case MUSE_VC_EV_RESPONSE_CREATED:
         drop_caption_prefix(s_caption_read);
@@ -1077,7 +1105,11 @@ static void on_line(void *ctx, const char *line, size_t len)
     case MUSE_VC_EV_USER_TEXT:
         if (before) {
             char heard[EV_TEXT];
-            muse_hatch_tail_words(decode_caption(ev.text), heard, sizeof(heard));
+            const char *transcript = decode_caption(ev.text);
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+            k10_lamp_heard(!end_requested() && !s_call.held ? transcript : nullptr);
+#endif
+            muse_hatch_tail_words(transcript, heard, sizeof(heard));
             if (heard[0]) emit(MUSE_VOICE_CALL_EV_HEARD, heard);
         }
         break;
@@ -1274,7 +1306,12 @@ static bool begin_call(uint32_t gen)
     muse_vc_uuid(rnd, id);
     char admission[MUSE_VC_ADMISSION_MAX];
     const char *device = muse_voice_call_device_id();
-    if (!muse_vc_admission(id, device ? device : "", GREETING, admission, sizeof(admission)) ||
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    const bool greeting = !s_followup && (s_proactive || muse_settings_call_greeting());
+#else
+    const bool greeting = GREETING;
+#endif
+    if (!muse_vc_admission(id, device ? device : "", greeting, admission, sizeof(admission)) ||
         strlcat(admission, MUSE_VC_CAPABILITY_OFFER, sizeof(admission)) >= sizeof(admission)) {
         emit(MUSE_VOICE_CALL_EV_ENDED, "CALL FAILED");
         return true;
@@ -1363,6 +1400,8 @@ static void take_commands(int64_t now)
         start_rec_t &r = s_starts[gen % START_RING];
         uint32_t in_from = r.in_from.load(), press = r.press.load();
         bool ptt = r.ptt.load();
+        bool proactive = r.proactive.load();
+        bool followup = r.followup.load();
         if (s_gen.load() == gen) {   /* else it's being rewritten: next pass */
             if (s_call.state != MUSE_VC_IDLE) {
                 take(muse_vc_call_hang_up(&s_call, MUSE_VC_END_LOCAL, now));   /* a new call replaces it */
@@ -1370,6 +1409,8 @@ static void take_commands(int64_t now)
             s_taken_gen = gen;
             s_pending_gen = gen;
             s_ptt = ptt;
+            s_proactive = proactive;
+            s_followup = followup;
             s_st = 0;
             s_talk = false;
             s_tail_left = 0;
@@ -1592,16 +1633,21 @@ static void talk_word(uint32_t gen, bool held)
 }
 
 /* Publishes a start: its record first, then the generation that names it. */
-static uint32_t publish_start(bool ptt)
+static uint32_t publish_start(bool ptt, bool proactive = false, bool followup = false)
 {
     uint32_t gen = s_gen.load() + 1;   /* the voice task is s_gen's only writer */
     start_rec_t &r = s_starts[gen % START_RING];
     r.in_from.store(s_in_written.load());   /* bytes before this are an earlier call's */
     r.press.store(v_press);
     r.ptt.store(ptt);
+    r.proactive.store(proactive);
+    r.followup.store(followup);
     if (ptt) {
         talk_word(gen, true);
     }
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+        k10_lamp_call(false);
+#endif
     s_gen.store(gen);
     muse_session_call_wake();
     return gen;
@@ -1612,7 +1658,7 @@ extern "C" bool muse_voice_call_ready(void)
     return s_inited && muse_hatch_ready();
 }
 
-extern "C" void muse_voice_call_start(void)
+static void start_hands_free(bool proactive, bool followup)
 {
 #if CONFIG_MUSE_APP_VIEW
     muse_app_view_preempt(MUSE_APP_STOP_CALL);
@@ -1626,7 +1672,22 @@ extern "C" void muse_voice_call_start(void)
     v_ptt = v_talking = v_overflow = false;
     drain_out();
     s_flush_ack.store(s_flush_req.load());
-    publish_start(false);
+    publish_start(false, proactive, followup);
+}
+
+extern "C" void muse_voice_call_start_greeting(bool proactive)
+{
+    start_hands_free(proactive, false);
+}
+
+extern "C" void muse_voice_call_start_followup(void)
+{
+    start_hands_free(false, true);
+}
+
+extern "C" void muse_voice_call_start(void)
+{
+    muse_voice_call_start_greeting(false);
 }
 
 extern "C" void muse_voice_call_start_ptt(void)
@@ -1668,6 +1729,9 @@ extern "C" void muse_voice_call_end(void)
         }
         v_talking = false;
         s_end_gen.store(s_gen.load());
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+        k10_lamp_call(false);
+#endif
         muse_session_call_wake();
     }
 }

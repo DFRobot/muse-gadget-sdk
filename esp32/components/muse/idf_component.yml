@@ -16,6 +16,10 @@ dependencies:
   idf:
     version: ">=5.5"
   espressif/cjson: "~1.7"
+  espressif/esp32-camera:
+    version: "==2.1.8"
+    rules:
+      - if: '$CONFIG{MUSE_BOARD_ID} == "dfrobot_unihiker_k10"'
   joltwallet/littlefs:
     version: "^1.23"
     rules:

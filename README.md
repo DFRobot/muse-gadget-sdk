@@ -23,6 +23,8 @@ limitations under the License.
   </picture>
 </p>
 
+> **DFRobot UNIHIKER K10 Full:** This branch builds K10 firmware with real-time voice enabled by default. Hold A to record a voice note and release to send, or open the menu with B and select **Live call** with A. See the [K10 build, flash and usage guide](esp32/devices/dfrobot-unihiker-k10.md).
+
 Muse gadgets are open source devices you build yourself. Program an
 off-the-shelf ESP32 board or set up a Raspberry Pi with our device SDKs, then
 connect Muse to your displays, buttons, sensors, actuators, and whatever else

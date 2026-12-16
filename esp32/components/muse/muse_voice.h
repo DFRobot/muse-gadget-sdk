@@ -49,6 +49,12 @@ typedef enum {
 } muse_voice_view_t;
 muse_voice_view_t muse_voice_call_view(void);
 bool muse_voice_in_call(void);
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+/* Queues one light-care turn for the sensor's message (copied here). Refused
+ * while a call, a voice turn or the setting says no; the turn itself speaks
+ * Muse's reply, never a local script. */
+bool muse_voice_request_light_care(const char *message);
+#endif
 /* A reply plays on the gadget now: a musegadgets client's stream_audio
  * reaching the speaker, or a Live call's subtitles band on screen
  * (it holds a lit panel until it ends; it never wakes a dark one). Any task. */

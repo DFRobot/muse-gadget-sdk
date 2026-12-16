@@ -261,7 +261,14 @@ static void tick(const muse_wakeword_input_t *in)
         s_armed_us = esp_timer_get_time();
         s_arm_gen = atomic_load(&s_disables);
         muse_state_set_asleep(false);   /* like a talk press: the prompt must be seen */
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+        muse_wakeword_core_abort(&s_core);
+        muse_ww_ring_clear(&s_pre);
+        post_ptt(MUSE_PTT_DOWN);
+        return;
+#else
         muse_state_set_caption("HEY MUSE HEARD - SPEAK NOW");
+#endif
     }
     if (act & MUSE_WW_ACTION_POST_PTT_DOWN) {
         /* The seed is the pre-roll through this chunk (at most 1 s). The

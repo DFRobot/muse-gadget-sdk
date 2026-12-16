@@ -72,6 +72,39 @@ extern "C" bool noise_tx_has_contiguous_dma_headroom(void) {
         >= NOISE_TX_DMA_CONTIGUOUS_BYTES;
 }
 
+// One send's internal-DMA need. The payload is copied into DMA-capable buffers
+// about once per send, so the shipped reserve is twice a full batch (one in
+// flight, one queued). A smaller chunk needs twice itself plus the AES
+// descriptors, capped by that same reserve so a sub-batch send is never gated
+// more strictly than a full one; only the chunk shrinking makes a send
+// satisfiable while a call holds the pool.
+static constexpr size_t tx_burst_need(size_t bytes) {
+    if (bytes >= TUN_MAX_MSG_BYTES) return NOISE_TX_DMA_RESERVE_BYTES;
+    const size_t scaled = bytes * 2 + NOISE_TX_DMA_CONTIGUOUS_BYTES;
+    if (scaled >= NOISE_TX_DMA_RESERVE_BYTES) return NOISE_TX_DMA_RESERVE_BYTES;
+    return scaled < NOISE_TX_DMA_SMALL_RESERVE_BYTES
+        ? NOISE_TX_DMA_SMALL_RESERVE_BYTES : scaled;
+}
+static_assert(NOISE_TX_DMA_SMALL_RESERVE_BYTES
+                  == 2 * NOISE_TX_DMA_SMALL_CHUNK_BYTES
+                      + NOISE_TX_DMA_CONTIGUOUS_BYTES,
+              "small reserve must be 2 small chunks + the AES floor");
+
+extern "C" bool noise_tx_has_burst_free(size_t bytes, size_t *dma_free,
+                                        size_t *dma_need) {
+    const size_t need = tx_burst_need(bytes);
+    const size_t available = heap_caps_get_free_size(MALLOC_CAP_DMA);
+    if (dma_free) *dma_free = available;
+    if (dma_need) *dma_need = need;
+    return available >= need;
+}
+
+extern "C" bool noise_tx_has_burst_headroom(size_t bytes, size_t *dma_free,
+                                            size_t *dma_need) {
+    if (!noise_tx_has_burst_free(bytes, dma_free, dma_need)) return false;
+    return noise_tx_has_contiguous_dma_headroom();
+}
+
 // Tunnel-stream keepalive sentinel: a single reserved byte sent as the ping
 // BodyChunk (and echoed as the pong). An EMPTY BodyChunk can't be used — the
 // server-side noise-transport dispatcher and the ingress bridge both drop
@@ -563,10 +596,14 @@ extern "C" void noise_tunnel_tick(const noise_tunnel_emit_t *emit) {
     // traffic implicitly proves liveness without needing a ping.
     if (now - s_last_ping_us >= TUN_KEEPALIVE_INTERVAL_US
         && now - s_last_rx_us >= TUN_KEEPALIVE_INTERVAL_US) {
-        // The ping seals through the same AES DMA path as data. Leave the
-        // timestamp unchanged while gated so the next tick can retry.
-        if (!noise_tx_has_dma_headroom(nullptr)
-            || !noise_tx_has_contiguous_dma_headroom()) return;
+        // The ping seals through the same AES DMA path as data, but it carries
+        // one byte: it needs the small-send budget, not the 8 KiB batch margin.
+        // Gating it on the batch margin starved it exactly when it mattered — a
+        // held result under pressure kept the ping from ever leaving, so 65s
+        // with no inbound frame marked a healthy tunnel down and the reopen that
+        // followed was gated too, tearing the session down. Leave the timestamp
+        // unchanged while gated so the next tick can retry.
+        if (!noise_tx_has_burst_headroom(1, nullptr, nullptr)) return;
         s_last_ping_us = now;
         if (!s_unanswered_ping_us) s_unanswered_ping_us = now;
         const uint8_t ping = TUN_KEEPALIVE_SENTINEL;

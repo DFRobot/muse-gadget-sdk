@@ -25,6 +25,10 @@
 #include <math.h>
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
+#include "sensors/k10_sensors.h"
+#if CONFIG_MUSE_K10_CAMERA
+#include "camera/k10_camera.h"
+#endif
 #include "driver/i2s_std.h"
 #include "driver/rtc_io.h"
 #include "driver/spi_master.h"
@@ -53,7 +57,7 @@ static esp_lcd_panel_handle_t s_panel;
 static led_strip_handle_t s_rgb;
 static i2s_chan_handle_t s_tx, s_rx;
 static SemaphoreHandle_t s_io_lock;
-static uint16_t s_outputs; /* Hold the unused camera in reset. */
+static uint16_t s_outputs; /* Hold the camera in reset between captures. */
 
 static esp_err_t io_write(uint8_t reg, uint16_t value)
 {
@@ -70,6 +74,17 @@ static void set_brightness(int pct)
     xSemaphoreGive(s_io_lock);
     if (err != ESP_OK) ESP_LOGW(TAG, "backlight: %s", esp_err_to_name(err));
 }
+
+#if CONFIG_MUSE_K10_CAMERA
+static esp_err_t camera_reset(bool released)
+{
+    xSemaphoreTake(s_io_lock, portMAX_DELAY);
+    s_outputs = (s_outputs & ~2u) | (released ? 2u : 0u);
+    esp_err_t err = io_write(2, s_outputs);
+    xSemaphoreGive(s_io_lock);
+    return err;
+}
+#endif
 
 static void rgb_task(void *arg)
 {
@@ -106,6 +121,7 @@ static void rgb_task(void *arg)
 
 static esp_err_t init(void)
 {
+    k10_lamp_init();
     /* A BOOT wake (power_off) leaves GPIO0 as an RTC IO; hand it back to the
      * digital matrix before audio_init makes it the I2S bit clock. */
     rtc_gpio_deinit(GPIO_NUM_0);
@@ -137,6 +153,10 @@ static esp_err_t init(void)
     ESP_RETURN_ON_FALSE(xTaskCreateWithCaps(rgb_task, "k10_rgb", 3072, NULL, 2, NULL,
                                           MUSE_BIG_CAPS) == pdPASS,
                         ESP_ERR_NO_MEM, TAG, "RGB task");
+    k10_sensors_start(s_i2c);
+#if CONFIG_MUSE_K10_CAMERA
+    k10_camera_register(camera_reset);
+#endif
     return ESP_OK;
 }
 

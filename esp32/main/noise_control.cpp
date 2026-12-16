@@ -76,6 +76,13 @@ extern "C" {
 #if CONFIG_MUSE_ENABLED
 extern "C" {
 #include "muse_state.h"
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+#include "sensors/k10_sensors.h"
+#endif
+#if CONFIG_MUSE_K10_CAMERA
+#include "camera/k10_camera.h"
+#include "camera/k10_camera_config.h"
+#endif
 }
 #endif
 }
@@ -205,6 +212,15 @@ static char s_noise_host[256] = NOISE_DEFAULT_HOST;
 // multiple BodyChunks. The daemon reassembles by the u32-LE length prefix, so
 // chunk boundaries are transparent. Matches the proven ~8 KB tunnel batch size.
 #define CTRL_BODY_CHUNK_MAX (CARDPUTER_CONTROL_SESSION ? 2048 : SMALL_CONTROL_SESSION ? 4096 : 8192)
+
+// The chunk a control message drains in while the DMA pool cannot give a full
+// chunk its burst margin (a Live call owns most of it). Same number as the
+// tunnel's small-send budget, so a chunk can never be sized for one margin and
+// gated on the other. The daemon reassembles by the u32-LE length prefix, so
+// the smaller chunk is invisible to it.
+#define CTRL_BODY_CHUNK_MIN NOISE_TX_DMA_SMALL_CHUNK_BYTES
+static_assert(CTRL_BODY_CHUNK_MAX >= CTRL_BODY_CHUNK_MIN,
+              "small chunk must not exceed the transport's chunk");
 
 // WebSocket send/receive buffers. The protocol allows 64 KB frames, but
 // outbound frames are bounded by OUT_ENV_SCRATCH and inbound ones by
@@ -1295,18 +1311,38 @@ static json_send_status send_json_body_chunk(esp_tls_t *tls, Session &session,
     if (body.prefix_sent && body.json_offset == body.json_len) {
         return json_send_status::Complete;
     }
-    // Recheck both budgets before EVERY chunk, including retained registration:
-    // the queue-boundary sample cannot cover later turns of a paused message.
-    if (tx_needs_dma_reserve<Session>::value
-        && (!noise_tx_has_dma_headroom(nullptr) || !noise_tx_has_contiguous_dma_headroom())) {
-        return json_send_status::Pending;
-    }
-
+    // Recheck the send budget before EVERY chunk, including a retained
+    // registration: the queue-boundary sample cannot cover later turns of a
+    // paused message. A chunk too big for the 8 KiB batch margin is retried as
+    // a small one instead of parking the message: the same bytes then need only
+    // the small-send budget, which is what a result drains on while a call
+    // holds the pool.
     size_t prefix_len = body.prefix_sent ? 0 : 4;
-    size_t n = body.json_len - body.json_offset;
     size_t chunk_max = body_chunk_max(session);
+    size_t n = body.json_len - body.json_offset;
     if (n > chunk_max - prefix_len) {
         n = chunk_max - prefix_len;
+    }
+    if (tx_needs_dma_reserve<Session>::value) {
+        size_t dma_free = 0;
+        size_t dma_need = 0;
+        bool fits = noise_tx_has_burst_headroom(prefix_len + n, &dma_free, &dma_need);
+        if (!fits && chunk_max > CTRL_BODY_CHUNK_MIN) {
+            chunk_max = CTRL_BODY_CHUNK_MIN;
+            n = body.json_len - body.json_offset;
+            if (n > chunk_max - prefix_len) {
+                n = chunk_max - prefix_len;
+            }
+            fits = noise_tx_has_burst_headroom(prefix_len + n, &dma_free, &dma_need);
+            if (fits && !body.prefix_sent) {
+                ESP_LOGW(TAG,
+                         "draining a %u-byte control message in %u-byte chunks: "
+                         "%u bytes of DMA free, this chunk needs %u",
+                         (unsigned)body.json_len, (unsigned)chunk_max,
+                         (unsigned)dma_free, (unsigned)dma_need);
+            }
+        }
+        if (!fits) return json_send_status::Pending;
     }
     const uint8_t *data = reinterpret_cast<const uint8_t *>(body.json)
         + body.json_offset;
@@ -1703,10 +1739,15 @@ static bool req_pump_tx(esp_tls_t *tls, Session &session,
     // The loop turns every tick; the heap checks below walk the heap, so only
     // when there is something to send.
     if (!uxQueueMessagesWaiting(s_req_q)) return true;
+    req_op next;
+    if (xQueuePeek(s_req_q, &next, 0) != pdTRUE) return true;
     int32_t queued = s_req_queued_bytes;
-    if (tx_needs_dma_reserve<Session>::value
-        && (!noise_tx_has_dma_headroom_reclaiming(queued > 0 ? (size_t)queued : 0)
-            || !noise_tx_has_contiguous_dma_headroom())) return true;
+    if (tx_needs_dma_reserve<Session>::value) {
+        if (next.len <= NOISE_TX_DMA_SMALL_CHUNK_BYTES) {
+            if (!noise_tx_has_burst_headroom(next.len, nullptr, nullptr)) return true;
+        } else if (!noise_tx_has_dma_headroom_reclaiming(queued > 0 ? (size_t)queued : 0)
+                   || !noise_tx_has_contiguous_dma_headroom()) return true;
+    }
     if (tx_needs_dma_reserve<Session>::value && REQ_LOW_RAM
         && heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < REQ_TLS_BLOCK) return true;
     req_op op;
@@ -2303,6 +2344,23 @@ static char *build_register_json(void) {
                 nullptr, volume_optional);
 #endif
 
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+    add_command(commands, "sensors.read", k10_sensors_description(), nullptr, nullptr);
+    add_command(commands, "desk_lamp.on",
+                "Turn on the desk lamp and report its output state only when the user "
+                "explicitly asks during a live voice call (帮我开灯). Never turn it on "
+                "automatically in low light.",
+                nullptr, nullptr);
+    add_command(commands, "desk_lamp.off",
+                "Turn off the desk lamp and report its output state only when the user "
+                "explicitly asks during a live voice call (帮我关灯).",
+                nullptr, nullptr);
+    add_command(commands, "desk_lamp.status",
+                "Read only the desk lamp control output state, not measured brightness. "
+                "If the user wants to change it, prompt them to say 帮我开灯 or 帮我关灯 "
+                "during a live voice call.",
+                nullptr, nullptr);
+#endif
 #if CONFIG_HOMEHUB_SENSECAP_SENSORS
     add_command(commands, "sensors.read",
                 "Read the air sensors: CO2 in ppm, the tVOC index (1-500, 100 "
@@ -2361,7 +2419,11 @@ static char *build_register_json(void) {
                 nullptr, nullptr);
 #endif
 
-#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA
+#if CONFIG_MUSE_K10_CAMERA
+    add_command(commands, "camera.capture", k10_camera_description(), nullptr, nullptr);
+    cJSON_AddNumberToObject(cJSON_GetObjectItem(commands, "camera.capture"),
+                            "timeout_ms", K10_CAMERA_COMMAND_TIMEOUT_MS);
+#elif CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA
     add_command(commands, "camera.capture",
 #if CONFIG_MUSE_WATCHER_CAMERA
                 "Capture one still JPEG frame from the SenseCAP Watcher camera. "
@@ -2716,6 +2778,12 @@ static void handle_invoke_request(
     } else if (strcmp(command, "device.guide") == 0) {
         send_device_guide(session_generation, request_id);
     } else if (s_command_cb) {
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+        // Keep malformed lamp arguments distinct from a parameterless request.
+        if (strncmp(command, "desk_lamp.", sizeof("desk_lamp.") - 1) == 0) {
+            cmd_params = cJSON_GetObjectItem(root, "params");
+        }
+#endif
         cJSON *result = s_command_cb(command, cmd_params, request_id,
                                      session_generation);
         if (result) {
@@ -3132,8 +3200,13 @@ static bool control_tx_step(esp_tls_t *tls, Session &session, pending_json_body 
         }
     }
 #endif
+    // Dequeue once even the small-send budget is available: the message then
+    // drains in CTRL_BODY_CHUNK_MIN chunks. The per-chunk gate still parks it
+    // when not even that fits, so nothing leaves without a margin.
     pending_result pr;
-    while (!control_tx.json && (!tx_needs_dma_reserve<Session>::value || noise_tx_has_dma_headroom(nullptr))
+    while (!control_tx.json
+           && (!tx_needs_dma_reserve<Session>::value
+               || noise_tx_has_burst_free(CTRL_BODY_CHUNK_MIN, nullptr, nullptr))
            && xQueueReceive(s_result_q, &pr, 0) == pdTRUE) {
         if (!noise_ctrl_session_is_current(
                 pr.session_generation, session_generation)) {
@@ -3793,9 +3866,12 @@ static session_result_t run_session(stack_monitor_t *stack) {
         // while something waits.
         {
             size_t dma_free = 0;
+            size_t dma_need = 0;
+            // The same budget the dequeue and per-chunk gates use: a message
+            // that can still drain in small chunks is not held.
             bool held = (control_tx.json || uxQueueMessagesWaiting(s_result_q))
-                        && (!noise_tx_has_dma_headroom(&dma_free)
-                            || !noise_tx_has_contiguous_dma_headroom());
+                        && !noise_tx_has_burst_headroom(CTRL_BODY_CHUNK_MIN,
+                                                       &dma_free, &dma_need);
             int64_t now = esp_timer_get_time();
             if (!held) {
                 dma_held_since_us = 0;
@@ -3809,7 +3885,7 @@ static session_result_t run_session(stack_monitor_t *stack) {
                          : control_tx.is_registration ? "link.register"
                          : control_tx.is_heartbeat ? "link.heartbeat" : "a control message",
                          (int)((now - dma_held_since_us) / 1000000), (unsigned)dma_free,
-                         (unsigned)NOISE_TX_DMA_RESERVE_BYTES);
+                         (unsigned)dma_need);
             }
         }
 

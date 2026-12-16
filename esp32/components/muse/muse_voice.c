@@ -42,6 +42,9 @@
 #include "muse_photo_note.h"
 #endif
 #include "muse_settings.h"
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_LATEST_REPLY
+#include "muse_latest_reply.h"
+#endif
 #include "muse_motion.h"
 #include "muse_state.h"
 #include "muse_wakeword_glue.h"
@@ -363,6 +366,56 @@ static volatile bool s_mp3test;
 static atomic_int s_call_view;
 static atomic_bool s_ptt_call;
 static atomic_bool s_shutdown;
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+#define MUSE_LIGHT_CARE_TEXT_MAX 1024       /* the K10 message's own cap, with slack */
+#define MUSE_LIGHT_CARE_WINDOW_US 45000000LL
+
+/* One pending care event: the window it was claimed for and its own copy of the
+ * message, in one node, so the two are published and taken together and never
+ * seen apart. The slot holds one node or NULL, a producer fills only an empty
+ * slot, and whoever takes a node owns its message and frees it. Nobody frees a
+ * message it did not take. */
+typedef struct {
+    int64_t due;
+    char *msg;
+} care_claim_t;
+static _Atomic(care_claim_t *) s_care_claim;
+
+/* The whole pending claim leaves in one exchange: there is no window in which
+ * its window and its message could belong to different events. */
+static care_claim_t *care_claim_take(void)
+{
+    return atomic_exchange(&s_care_claim, NULL);
+}
+
+static void care_claim_free(care_claim_t *claim)
+{
+    if (!claim) return;
+    free(claim->msg);
+    free(claim);
+}
+
+bool muse_voice_request_light_care(const char *message)
+{
+    if (!message || !message[0] || strlen(message) >= MUSE_LIGHT_CARE_TEXT_MAX) return false;
+    if (!muse_settings_light_care() || muse_voice_in_call() ||
+        muse_state_mode(NULL) != MUSE_MODE_IDLE || !muse_hatch_ready()) return false;
+    care_claim_t *claim = malloc(sizeof(*claim));
+    char *copy = claim ? strdup(message) : NULL;
+    if (!copy) {
+        free(claim);
+        return false;
+    }
+    claim->due = esp_timer_get_time() + MUSE_LIGHT_CARE_WINDOW_US;
+    claim->msg = copy;
+    care_claim_t *empty = NULL;
+    if (!atomic_compare_exchange_strong(&s_care_claim, &empty, claim)) {
+        care_claim_free(claim);   /* another event is pending: it keeps its own */
+        return false;
+    }
+    return true;
+}
+#endif
 static atomic_bool s_reply_waiting;
 
 bool muse_voice_reply_waiting(void) { return atomic_load(&s_reply_waiting); }
@@ -1081,8 +1134,10 @@ static void go_idle(const char *caption);
  * true if interrupted by a new press. *delivered: the VM has the note.
  * opening: the caption until there's a transcript or reply.
  */
-static bool hatch_reply(bool *delivered, const char *opening)
+static bool hatch_reply_result(bool *delivered, const char *opening, bool *playback_ok)
 {
+    bool write_ok = true;
+    if (playback_ok) *playback_ok = false;
     muse_wakeword_set_playback(true);   /* never trigger on Muse's own voice */
     atomic_store(&s_reply_waiting, false);
     muse_state_set_progress(0);   /* the recording's progress must not carry into the reply (#334) */
@@ -1170,7 +1225,10 @@ static bool hatch_reply(bool *delivered, const char *opening)
                 ESP_LOGI(TAG, "reply audio after %.2fs", (esp_timer_get_time() - t0) / 1e6);
             }
             muse_state_set_level(muse_audio_level(buf, n));
-            muse_audio_write(buf, n);
+            if (muse_audio_write(buf, n) != ESP_OK) write_ok = false;
+            if (playback_ok && (!muse_settings_speaker_on() || muse_settings_volume() <= 0 || muse_motion_quiet())) {
+                write_ok = false;
+            }
             last_audio_us = esp_timer_get_time();
             played += n;
         } else if (done) {
@@ -1244,8 +1302,14 @@ static bool hatch_reply(bool *delivered, const char *opening)
             vTaskDelay(pdMS_TO_TICKS(REPLY_COMPLETE_POLL_MS));
         }
     }
+    if (playback_ok) *playback_ok = done && played && write_ok;
     atomic_store(&s_reply_waiting, false);
     return false;
+}
+
+static bool hatch_reply(bool *delivered, const char *opening)
+{
+    return hatch_reply_result(delivered, opening, NULL);
 }
 
 /*
@@ -1976,7 +2040,29 @@ static void call_view(muse_voice_view_t view)
 /* One read/write per pass paces the shared duplex bus. PTT admits the held
  * interval plus a bounded capture-lag tail; never idle pre-roll or a block
  * crossing into a different press. */
-static void run_call(bool ptt, size_t waking_chunks)
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+static void apply_reply_gain(int16_t *pcm, size_t frames, unsigned preset)
+{
+    static const float gains[MUSE_REPLY_GAIN_COUNT] = {1.0f, 3.16227766f, 7.94328235f, 15.84893192f};
+    if (preset == 0 || preset >= MUSE_REPLY_GAIN_COUNT) return;
+    const float gain = gains[preset];
+    const float knee = 23198.0f;
+    const float ceiling = 29204.0f;
+    const float span = ceiling - knee;
+    for (size_t i = 0; i < frames; ++i) {
+        float sample = pcm[i] * gain;
+        float mag = fabsf(sample);
+        if (mag > knee) {
+            const float over = mag - knee;
+            mag = knee + span * (over / (span + over));
+        }
+        const int16_t rounded = (int16_t)lroundf(mag);
+        pcm[i] = sample < 0 ? -rounded : rounded;
+    }
+}
+#endif
+
+static void run_call(bool ptt, size_t waking_chunks, bool followup)
 {
     static int16_t out[MUSE_AUDIO_CHUNK];
     static const int16_t silence[MUSE_AUDIO_CHUNK];
@@ -1985,6 +2071,9 @@ static void run_call(bool ptt, size_t waking_chunks)
     muse_vc_gate_init(&c.gate, false, ptt ? 0 : CALL_TAIL_US);
     bool ended = false;
     int64_t caption_until = 0;
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+    const unsigned reply_gain = muse_settings_reply_gain();
+#endif
 #if CONFIG_LV_USE_SNAPSHOT
     int64_t last_write = 0, longest_write_gap = 0;
     unsigned empty_during_speech = 0, write_errors = 0;
@@ -2005,7 +2094,11 @@ static void run_call(bool ptt, size_t waking_chunks)
 #if CONFIG_MUSE_VOICE_SOFTWARE_AEC
     /* Hands-free only (#382): the mic stays open while Muse talks; NULL (no
      * AEC, or it couldn't start): half-duplex, as without it. */
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    muse_aec_t *aec = !ptt && muse_settings_call_aec() ? muse_aec_start() : NULL;
+#else
     muse_aec_t *aec = ptt ? NULL : muse_aec_start();
+#endif
 #endif
     if (ptt) {
         muse_voice_call_start_ptt();
@@ -2016,7 +2109,11 @@ static void run_call(bool ptt, size_t waking_chunks)
             pre_get(i, s_chunk);
             c.awaiting |= muse_voice_call_audio(s_chunk, MUSE_AUDIO_CHUNK);
         }
-    } else muse_voice_call_start();
+    } else if (followup) {
+        ESP_LOGI(TAG, "care: connecting hands-free without greeting");
+        muse_voice_call_start_followup();
+    } else muse_voice_call_start_greeting(false);
+    int64_t first_input_due = 0;
     while (!ended) {
         call_input(&c);
         unsigned press = c.press;
@@ -2028,10 +2125,20 @@ static void run_call(bool ptt, size_t waking_chunks)
         while ((ev = muse_voice_call_event(text, sizeof(text))) != MUSE_VOICE_CALL_EV_NONE) {
             switch (ev) {
             case MUSE_VOICE_CALL_EV_READY:
+                if (followup && !c.live) {
+                    first_input_due = now + 30000000LL;
+                    ESP_LOGI(TAG, "care: call ready, waiting 30s for speech");
+                }
                 c.live = true;
                 muse_state_set_caption(ptt ? "Hold yellow to talk" : "In a call, press to hang up");
                 break;
+            case MUSE_VOICE_CALL_EV_INPUT_START:
             case MUSE_VOICE_CALL_EV_HEARD:
+                if (first_input_due) {
+                    first_input_due = 0;
+                    ESP_LOGI(TAG, "care: first speech detected");
+                }
+                if (ev == MUSE_VOICE_CALL_EV_INPUT_START) break;
                 caption_until = 0;
                 muse_state_set_caption("\"%s\"", text);
                 break;
@@ -2063,6 +2170,11 @@ static void run_call(bool ptt, size_t waking_chunks)
             if (ended) break;
         }
         if (ended) break;
+        if (!c.hung_up && first_input_due && now >= first_input_due) {
+            ESP_LOGI(TAG, "care: no speech in 30s, hanging up");
+            c.hung_up = true;
+            call_input(&c);
+        }
         muse_voice_call_ptt_status_t status = {0};
         if (ptt) {
             muse_voice_call_ptt_status(&status);
@@ -2119,6 +2231,9 @@ static void run_call(bool ptt, size_t waking_chunks)
             caption_until = 0;
             muse_vc_gate_flush(&c.gate, now);
         }
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+        apply_reply_gain(out, n, reply_gain);
+#endif
         if (n) muse_vc_gate_playout(&c.gate, out, n, now, CALL_SPEAKER_LAG_US);
         esp_err_t written = muse_audio_write(n ? out : silence, n ? n : MUSE_AUDIO_CHUNK);
 #if CONFIG_LV_USE_SNAPSHOT
@@ -2201,6 +2316,9 @@ static void run_call(bool ptt, size_t waking_chunks)
             muse_state_set_level(0);
             call_view(MUSE_VOICE_VIEW_SPEAKING);
             muse_state_set_level(muse_audio_level(out, n));
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+            apply_reply_gain(out, n, reply_gain);
+#endif
             muse_audio_write(out, n);
         }
     }
@@ -2687,6 +2805,54 @@ static void voice_task(void *arg)
                 }
                 continue;
             }
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+            const care_claim_t *pending = atomic_load(&s_care_claim);
+            if (pending) {
+                if (!muse_settings_light_care() || esp_timer_get_time() > pending->due) {
+                    care_claim_free(care_claim_take());
+                } else if (muse_voice_in_call()) {
+                    /* A call is already under way: the care request is dropped
+                     * there, not held to speak after that call. */
+                    care_claim_free(care_claim_take());
+                    ESP_LOGI(TAG, "light care dropped: in a call");
+                } else if (xQueuePeek(s_queue, &next, 0) != pdTRUE &&
+                           !muse_hatch_incoming() && muse_state_mode(NULL) == MUSE_MODE_IDLE &&
+                           muse_hatch_ready()) {
+                    care_claim_t *mine = care_claim_take();
+                    char *care = mine ? mine->msg : NULL;
+                    if (care) {
+                        bool care_delivered, playback_ok;
+                        uint32_t epoch = muse_input_call_epoch();
+                        mine->msg = NULL;   /* the turn owns it from here */
+                        care_claim_free(mine);
+                        set_resting(false);
+                        muse_state_set_asleep(false);
+                        muse_wifi_power(MUSE_WIFI_FULL);
+                        claim_audio(true);   /* a reply, not a call: the speaker is ours */
+                        AT("light care");
+                        muse_hatch_care_turn(care);
+                        free(care);
+                        pending_down = hatch_reply_result(&care_delivered, "Checking the light", &playback_ok);
+                        pre_reset();
+                        if (!pending_down && playback_ok && !atomic_load(&s_shutdown) &&
+                            muse_settings_light_care() && epoch == muse_input_call_epoch() &&
+                            xQueuePeek(s_queue, &next, 0) != pdTRUE && !muse_voice_in_call() &&
+                            muse_voice_call_ready()) {
+                            s_press_input_epoch = epoch;
+                            s_press_mark = 0;
+                            run_call(false, 0, true);
+                            ESP_LOGI(TAG, "care: follow-up ended");
+                            continue;
+                        }
+                        if (!pending_down && muse_state_mode(NULL) != MUSE_MODE_IDLE) {
+                            muse_state_make_happy();
+                            go_idle("");
+                        }
+                        continue;
+                    }
+                }
+            }
+#endif
             /* The 20 ms read paces this loop. */
             idle_capture(false);
             if (xQueueReceive(s_queue, &ev, 0) != pdTRUE) {
@@ -2722,6 +2888,23 @@ static void voice_task(void *arg)
              * off): it's coming, say so. No link, or not set up (setup
              * happens in the app): "Open Muse app". */
             go_idle(muse_link_token_stored() && mg_voice_client_linked() ? CAPTION_CONNECTING : "Open Muse app");
+            continue;
+        }
+#endif
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_WAKEWORD_ENABLE && CONFIG_MUSE_REALTIME_VOICE
+        if (synthetic) {
+            pending_down = false;
+            pre_reset();
+            if (atomic_load(&s_shutdown) || hands_free_off() ||
+                s_press_input_epoch != muse_input_call_epoch()) {
+                go_idle("");
+            } else if (muse_voice_call_ready()) {
+                muse_wifi_power(MUSE_WIFI_FULL);
+                run_call(false, 0, false);
+            } else {
+                if (!muse_wifi_connected()) muse_wifi_apply();
+                go_idle(not_ready_reason());
+            }
             continue;
         }
 #endif
@@ -2768,17 +2951,24 @@ static void voice_task(void *arg)
                      * happy bounce, no hint. */
                     muse_state_make_happy();
                     go_idle("");
-#if CONFIG_MUSE_REALTIME_VOICE && !CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY
+#if CONFIG_MUSE_REALTIME_VOICE && !CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && \
+    !(CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_WAKEWORD_ENABLE)
                 /* Other boards retain tap-to-call beside holding for a note,
                  * for a press still of this input epoch (#311), over Wi-Fi. */
                 } else if (wifi_route && s_press_input_epoch == muse_input_call_epoch() &&
                            muse_voice_call_ready()) {
                     muse_wifi_power(MUSE_WIFI_FULL);
-                    run_call(false, 0);
+                    run_call(false, 0, false);
                     pre_reset();
 #endif
                 } else {
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_LATEST_REPLY
+                    if (!atomic_load(&s_shutdown) && s_press_input_epoch == muse_input_call_epoch()) {
+                        muse_latest_reply_open();
+                    }
+#else
                     too_short("Hold to talk");   /* a tap of the talk key: a hint (#283) */
+#endif
                 }
                 continue;
             }
@@ -2839,7 +3029,7 @@ static void voice_task(void *arg)
 #if CONFIG_MUSE_REALTIME_VOICE
         if (ptt && !synthetic) {   /* a wake word turn is a voice note, not a call */
             pending_down = false;
-            if (muse_voice_call_ready()) run_call(true, wake ? s_pre_fill : 0);
+            if (muse_voice_call_ready()) run_call(true, wake ? s_pre_fill : 0, false);
             else {
                 muse_input_clear_call_pending(s_press_mark);
                 if (!muse_wifi_connected()) muse_wifi_apply();
@@ -2895,11 +3085,12 @@ static void voice_task(void *arg)
                 go_idle("Microphone error, try again");   /* never a tap (#311) */
                 continue;
             }
-#if CONFIG_MUSE_REALTIME_VOICE && !CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY
+#if CONFIG_MUSE_REALTIME_VOICE && !CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && \
+    !(CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_WAKEWORD_ENABLE)
             /* Other boards retain tap-to-call beside holding for a note, for
              * a press still of this input epoch (#311). */
             if (s_press_input_epoch == muse_input_call_epoch() && muse_voice_call_ready()) {
-                run_call(false, 0);
+                run_call(false, 0, false);
                 pre_reset();
                 continue;
             }

@@ -1945,6 +1945,9 @@ static void build_screen(void)
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
     lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_LATEST_REPLY
+    muse_latest_reply_build(NULL, caption_font_for);
+#endif
     lv_obj_t *face = scr;
     if (muse_board->touch) {
         /* Swipe left from Muse for settings. */

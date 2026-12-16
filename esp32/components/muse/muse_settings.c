@@ -75,6 +75,11 @@ static struct {
 static SemaphoreHandle_t s_lock;
 /* StopWatch samples this at the next press, never during an active call. */
 static atomic_bool s_voice_notes;
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+static atomic_bool s_call_greeting, s_call_aec;
+static atomic_bool s_light_care;
+static atomic_uint s_light_lux = 100;
+#endif
 #if CONFIG_MUSE_MOTION_GESTURES
 static atomic_bool s_lift_wake, s_face_down_quiet;
 #endif
@@ -116,6 +121,19 @@ static void save_u8(const char *key, uint8_t v)
     nvs_set_u8(s_nvs, key, v);
     nvs_commit(s_nvs);
 }
+
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+static atomic_uchar s_reply_gain = MUSE_REPLY_GAIN_COUNT - 1;
+
+unsigned muse_settings_reply_gain(void) { return atomic_load(&s_reply_gain); }
+
+void muse_settings_set_reply_gain(unsigned preset)
+{
+    if (preset >= MUSE_REPLY_GAIN_COUNT || preset == muse_settings_reply_gain()) return;
+    atomic_store(&s_reply_gain, preset);
+    save_u8("reply_gain", preset);
+}
+#endif
 
 static void save_str(const char *key, const char *v)
 {
@@ -184,6 +202,18 @@ esp_err_t muse_settings_init(void)
         s.speaker_on = b;
     }
     load_u8("mic_gain", &s.mic_gain);
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+    if (nvs_get_u8(s_nvs, "reply_gain", &b) == ESP_OK && b < MUSE_REPLY_GAIN_COUNT)
+        atomic_store(&s_reply_gain, b);
+#endif
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    if (nvs_get_u8(s_nvs, "light_care", &b) == ESP_OK) atomic_store(&s_light_care, b != 0);
+    uint16_t lux;
+    if (nvs_get_u16(s_nvs, "light_lux", &lux) == ESP_OK && lux >= 10 && lux <= 2000)
+        atomic_store(&s_light_lux, lux);
+    if (nvs_get_u8(s_nvs, "call_greeting", &b) == ESP_OK) atomic_store(&s_call_greeting, b != 0);
+    if (nvs_get_u8(s_nvs, "call_aec", &b) == ESP_OK) atomic_store(&s_call_aec, b != 0);
+#endif
 #if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
     if (nvs_get_u8(s_nvs, "voice_notes", &b) == ESP_OK) {
         atomic_store(&s_voice_notes, b != 0);
@@ -381,6 +411,39 @@ bool muse_settings_forget_server(void)
 int muse_settings_text_size(void) { return s.text_size == TEXT_SIZE_UNSET ? s_text_default : s.text_size; }
 bool muse_settings_wifi_on(void) { return s.wifi_on; }
 bool muse_settings_ble_on(void) { return s.ble_on; }
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+bool muse_settings_light_care(void) { return atomic_load(&s_light_care); }
+unsigned muse_settings_light_lux(void) { return atomic_load(&s_light_lux); }
+void muse_settings_set_light_care(bool on)
+{
+    atomic_store(&s_light_care, on);
+    save_u8("light_care", on);
+}
+void muse_settings_set_light_lux(unsigned lux)
+{
+    if (lux < 10 || lux > 2000) return;
+    atomic_store(&s_light_lux, lux);
+    nvs_set_u16(s_nvs, "light_lux", (uint16_t)lux);
+    nvs_commit(s_nvs);
+}
+
+bool muse_settings_call_greeting(void) { return atomic_load(&s_call_greeting); }
+
+void muse_settings_set_call_greeting(bool on)
+{
+    atomic_store(&s_call_greeting, on);
+    save_u8("call_greeting", on);
+}
+
+bool muse_settings_call_aec(void) { return atomic_load(&s_call_aec); }
+
+void muse_settings_set_call_aec(bool on)
+{
+    atomic_store(&s_call_aec, on);
+    save_u8("call_aec", on);
+}
+#endif
+
 bool muse_settings_voice_notes(void) { return atomic_load(&s_voice_notes); }
 #if CONFIG_MUSE_MOTION_GESTURES
 bool muse_settings_lift_wake(void) { return atomic_load(&s_lift_wake); }

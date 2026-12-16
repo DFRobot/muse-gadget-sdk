@@ -133,6 +133,10 @@ static const char *TAG = "link.image";
 typedef struct {
     char *url;  // or, for a file from the VM, the request path
     bool vm;
+#if CONFIG_MUSE_K10_CAMERA
+    const uint8_t *local;
+    size_t local_size, local_pos;
+#endif
     int row;
     int gray_levels;
     bool gray_started;
@@ -162,6 +166,9 @@ typedef struct {
     int x0, y0;
 #if !JPEG_PERIPHERAL
     uint16_t mcu[JPEG_MCU_PIXELS];
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+    int cover_step, cover_den, cover_x, cover_y;
+#endif
 #else
     char err[48];
 #endif
@@ -239,6 +246,15 @@ static int vm_read(fetch_t *f, uint8_t *buf, size_t len);
 // Read up to `len` bytes, waiting for all of them unless the body ends.
 // Returns the count read, or -1 on a network error, low memory or timeout.
 static int fetch_read(fetch_t *f, uint8_t *buf, size_t len) {
+#if CONFIG_MUSE_K10_CAMERA
+    if (f->local) {
+        size_t left = f->local_size - f->local_pos;
+        if (len > left) len = left;
+        memcpy(buf, f->local + f->local_pos, len);
+        f->local_pos += len;
+        return (int)len;
+    }
+#endif
     size_t have = 0;
     while (have < len && f->peek_len) {
         buf[have++] = f->peek[0];
@@ -326,16 +342,66 @@ static UINT jpeg_in(JDEC *jd, BYTE *buf, UINT len) {
     return skipped;
 }
 
+static uint16_t jpeg_pixel(const uint8_t *rgb) {
+    uint16_t px = ((rgb[0] & 0xF8) << 8) | ((rgb[1] & 0xFC) << 3) | (rgb[2] >> 3);
+    return (uint16_t)((px >> 8) | (px << 8));
+}
+
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+static void jpeg_cover_init(fetch_t *f, int w, int h) {
+    // Sample both axes at the same step, around the centres of the images.
+    bool width_limited = w * f->height <= h * f->width;
+    int step = width_limited ? w : h;
+    int den = width_limited ? f->width : f->height;
+    f->cover_x = w * den - (f->width - 1) * step;
+    f->cover_y = h * den - (f->height - 1) * step;
+    f->cover_den = 2 * den;
+    f->cover_step = 2 * step;
+}
+
+static int cover_edge(int src, int origin, int den, int step, int limit) {
+    int n = src * den - origin;
+    if (n <= 0) return 0;
+    int edge = (n + step - 1) / step;
+    return edge < limit ? edge : limit;
+}
+
+static UINT jpeg_cover_out(fetch_t *f, const uint8_t *rgb, JRECT *r, int stride) {
+    int x0 = cover_edge(r->left, f->cover_x, f->cover_den, f->cover_step, f->width);
+    int x1 = cover_edge(r->right + 1, f->cover_x, f->cover_den, f->cover_step, f->width);
+    int y0 = cover_edge(r->top, f->cover_y, f->cover_den, f->cover_step, f->height);
+    int y1 = cover_edge(r->bottom + 1, f->cover_y, f->cover_den, f->cover_step, f->height);
+    for (int y = y0; y < y1; y += 16) {
+        int h = y1 - y < 16 ? y1 - y : 16;
+        for (int x = x0; x < x1; x += 16) {
+            int w = x1 - x < 16 ? x1 - x : 16;
+            int cols[16];
+            for (int i = 0; i < w; ++i) {
+                cols[i] = (f->cover_x + (x + i) * f->cover_step) / f->cover_den - r->left;
+            }
+            for (int j = 0; j < h; ++j) {
+                int row = (f->cover_y + (y + j) * f->cover_step) / f->cover_den - r->top;
+                for (int i = 0; i < w; ++i) {
+                    f->mcu[j * w + i] = jpeg_pixel(rgb + 3 * (row * stride + cols[i]));
+                }
+            }
+            if (!draw_rect(f, x, y, w, h, f->mcu)) return 0;
+        }
+    }
+    return 1;
+}
+#endif
+
 static UINT jpeg_out(JDEC *jd, void *bitmap, JRECT *rect) {
     fetch_t *f = jd->device;
     int w = rect->right - rect->left + 1;
     int h = rect->bottom - rect->top + 1;
     const uint8_t *rgb = bitmap;
     if (w <= 0 || h <= 0 || w * h > JPEG_MCU_PIXELS) return 0;
-    for (int i = 0; i < w * h; i++, rgb += 3) {
-        uint16_t px = ((rgb[0] & 0xF8) << 8) | ((rgb[1] & 0xFC) << 3) | (rgb[2] >> 3);
-        f->mcu[i] = (uint16_t)((px >> 8) | (px << 8));
-    }
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+    if (f->cover_den) return jpeg_cover_out(f, rgb, rect, w);
+#endif
+    for (int i = 0; i < w * h; i++, rgb += 3) f->mcu[i] = jpeg_pixel(rgb);
     return draw_rect(f, f->x0 + rect->left, f->y0 + rect->top, w, h, f->mcu);
 }
 
@@ -348,23 +414,47 @@ static const char *draw_jpeg(fetch_t *f, int *out_w, int *out_h, int *out_scale)
     JDEC jd = {0};
     JRESULT rc = jd_prepare(&jd, jpeg_in, pool, JPEG_POOL_BYTES, f);
     if (rc == JDR_OK) {
-        // Shrink by the smallest power of two that fits below `row`.
-        int avail = f->height - TOP_ROW(f);
-        uint8_t scale = 0;
-        while (scale < 3 && ((int)(jd.width >> scale) > f->width
-                             || (int)(jd.height >> scale) > avail)) {
-            scale++;
-        }
-        int w = (int)(jd.width >> scale), h = (int)(jd.height >> scale);
-        *out_w = w;
-        *out_h = h;
-        *out_scale = 1 << scale;
-        if (w > f->width || h > avail) {
-            err = "JPEG is too large even at 1/8 scale";
-        } else {
-            f->x0 = (f->width - w) / 2;
-            f->y0 = CENTRED(f) ? (f->height - h) / 2 : f->row;
-            rc = jd_decomp(&jd, jpeg_out, scale);
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+        bool cover = f->vm;
+#if CONFIG_MUSE_K10_CAMERA
+        cover = cover || f->local;
+#endif
+        if (CENTRED(f) && cover) {
+            uint8_t scale = 0;
+            while (scale < 3 && (jd.width >> (scale + 1)) >= f->width &&
+                   (jd.height >> (scale + 1)) >= f->height) scale++;
+            if (!jd.width || !jd.height || (jd.width >> 3) > f->width ||
+                (jd.height >> 3) > f->height) {
+                err = "unsupported JPEG dimensions for full screen";
+            } else {
+                jpeg_cover_init(f, jd.width >> scale, jd.height >> scale);
+                *out_w = f->width;
+                *out_h = f->height;
+                *out_scale = 1 << scale;
+                rc = jd_decomp(&jd, jpeg_out, scale);
+                f->cover_den = 0;
+            }
+        } else
+#endif
+        {
+            // Shrink by the smallest power of two that fits below `row`.
+            int avail = f->height - TOP_ROW(f);
+            uint8_t scale = 0;
+            while (scale < 3 && ((int)(jd.width >> scale) > f->width
+                                 || (int)(jd.height >> scale) > avail)) {
+                scale++;
+            }
+            int w = (int)(jd.width >> scale), h = (int)(jd.height >> scale);
+            *out_w = w;
+            *out_h = h;
+            *out_scale = 1 << scale;
+            if (w > f->width || h > avail) {
+                err = "JPEG is too large even at 1/8 scale";
+            } else {
+                f->x0 = (f->width - w) / 2;
+                f->y0 = CENTRED(f) ? (f->height - h) / 2 : f->row;
+                rc = jd_decomp(&jd, jpeg_out, scale);
+            }
         }
     }
     if (!err && rc != JDR_OK) {
@@ -1094,6 +1184,25 @@ bool image_fetch_start_vm(const char *path, int row, image_fetch_done_cb done,
                           void *user, const char **code, const char **message) {
     return start(path, true, row, 0, done, user, code, message);
 }
+
+#if CONFIG_MUSE_K10_CAMERA
+bool image_fetch_draw_local_jpeg(const uint8_t *jpeg, size_t size) {
+    int w, h, out_w, out_h, scale;
+    if (!jpeg || !size || !led_status_display_info(&w, &h) || !image_fetch_claim()) return false;
+    fetch_t *f = heap_caps_calloc(1, sizeof(*f), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    bool ok = false;
+    if (f) {
+        f->width = w; f->height = h; f->row = IMAGE_FETCH_CENTRE;
+        f->local = jpeg; f->local_size = size;
+        ok = draw_jpeg(f, &out_w, &out_h, &scale) == NULL;
+        if (ok) led_status_draw_done();
+        else if (f->local_pos) led_status_show_animation();
+        free(f);
+    }
+    image_fetch_release();
+    return ok;
+}
+#endif
 
 bool image_fetch_claim(void) {
     bool expected = false;

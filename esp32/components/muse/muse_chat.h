@@ -201,6 +201,17 @@ void muse_chat_ui_text_turn(char *text);
 #endif
 void muse_hatch_text_cancel(void);
 
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+/*
+ * One low-light care turn: sends `message` as this device's own chat message in
+ * voice modality, and plays the reply's audio Muse streams back for it. Only a
+ * reply the acknowledgement binds to this request may be captioned or spoken;
+ * anything else is dropped unseen. Copied before this returns; refused while a
+ * turn runs. The device speaks nothing of its own here.
+ */
+void muse_hatch_care_turn(const char *message);
+#endif
+
 /*
  * Prints one "@chat" line per call (more if `text` is long): the type, then the
  * printf-style `fields` (JSON members, or NULL), then `text` escaped (or none).

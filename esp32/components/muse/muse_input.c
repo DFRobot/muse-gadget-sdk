@@ -637,6 +637,9 @@ static void menu_button(bool pressed, bool edge)
         set_asleep(false, muse_board->aux_button);
     } else if (!s_talk_down && !NOTE_TOGGLED()) {
         muse_state_poke();
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_LATEST_REPLY
+        if (!muse_voice_in_call() && muse_latest_reply_key(false)) return;
+#endif
         muse_menu_key(MUSE_MENU_DOWN);
     }
 }
@@ -772,6 +775,11 @@ static void talk_input(unsigned ev)
             muse_state_poke();
             if (!muse_board->keyboard) muse_menu_key(MUSE_MENU_SELECT);
             swallow = true;
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_LATEST_REPLY
+        } else if (!muse_voice_in_call() && muse_latest_reply_key(true)) {
+            muse_state_poke();
+            swallow = true;
+#endif
         } else if (voice) {
             post(MUSE_PTT_DOWN, false);
             talk_down = true;

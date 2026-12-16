@@ -104,6 +104,28 @@ bool noise_tx_has_dma_headroom_reclaiming(size_t reclaimable);
 // path; stream opens also retain their existing fragmentation exposure.
 bool noise_tx_has_contiguous_dma_headroom(void);
 
+// The chunk a control message drains in while the 8 KiB batch margin is short
+// (e.g. a Live call holds the rest of the DMA pool). Shrinking the chunk is
+// what shrinks the burst one send needs; it is not a lower reserve for a full
+// batch.
+#define NOISE_TX_DMA_SMALL_CHUNK_BYTES (2 * 1024)
+
+// The burst margin for one NOISE_TX_DMA_SMALL_CHUNK_BYTES send: 2 * chunk (one
+// in flight plus one queued, the same doubling the batch margin applies) plus
+// the 2 KiB AES floor above, which is also checked on its own. noise_tunnel.cpp
+// static_asserts this arithmetic. 6 KiB, against the 16 KiB a full batch needs.
+#define NOISE_TX_DMA_SMALL_RESERVE_BYTES (6 * 1024)
+
+// That budget (noise_tunnel.cpp: tx_burst_need) against the current heap,
+// without the largest-block walk: cheap enough for the result-queue boundary.
+// Optionally return the sample and the requirement for diagnostics.
+bool noise_tx_has_burst_free(size_t bytes, size_t *dma_free, size_t *dma_need);
+
+// The same budget AND the contiguous floor: what every control chunk and every
+// tunnel ping checks, before each send.
+bool noise_tx_has_burst_headroom(size_t bytes, size_t *dma_free,
+                                 size_t *dma_need);
+
 // Session established: open the tunnel stream and mark it live. Returns false
 // if the stream could not be opened (caller may treat as fatal or continue).
 bool noise_tunnel_on_session_up(const noise_tunnel_emit_t *emit);

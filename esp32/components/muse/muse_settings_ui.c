@@ -1843,6 +1843,20 @@ static void set_val(lv_obj_t *l, const char *fmt, int v)
     set_text(l, buf);
 }
 
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+static void on_call_greeting_sw(lv_event_t *e)
+{
+    muse_settings_set_call_greeting(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+}
+
+#if CONFIG_MUSE_VOICE_SOFTWARE_AEC
+static void on_call_aec_sw(lv_event_t *e)
+{
+    muse_settings_set_call_aec(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+}
+#endif
+#endif
+
 static void on_speaker_sw(lv_event_t *e)
 {
     muse_settings_set_speaker_on(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
@@ -1998,7 +2012,17 @@ static void build_sound_page(lv_obj_t *tile)
 
 #if CONFIG_MUSE_WAKEWORD_ENABLE
     s_wake_sw = switch_row(list, "Wake word", muse_wakeword_enabled(), on_wake_sw);
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    note(list, "Say \"Hey Muse\" to start a call. Hold A to record a voice note.");
+#else
     note(list, "Listens for \"Hey Muse\" so you can start a voice note without holding the talk button.");
+#endif
+#endif
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    switch_row(list, "Call greeting", muse_settings_call_greeting(), on_call_greeting_sw);
+#if CONFIG_MUSE_VOICE_SOFTWARE_AEC
+    switch_row(list, "Echo cancel", muse_settings_call_aec(), on_call_aec_sw);
+#endif
 #endif
 #if CONFIG_MUSE_PHOTO_NOTES
     switch_row(list, "Photo with voice notes", muse_settings_photo_notes(), on_photo_sw);

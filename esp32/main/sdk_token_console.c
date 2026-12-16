@@ -41,6 +41,13 @@
 #include "muse_link.h"
 #endif
 #include "token_fp.h"
+#if CONFIG_MUSE_K10_CAMERA
+// Console-only camera forensics: trigger a capture without a Muse round trip.
+#include "cJSON.h"
+#include "image_fetch.h"
+#include "camera/k10_camera.h"
+#include "camera/k10_camera_config.h"
+#endif
 #if CONFIG_HOMEHUB_VOICE && !CONFIG_MUSE_ENABLED
 #include "voice.h"   // vol= (the bench volume)
 #endif
@@ -118,8 +125,58 @@ done:
     return true;
 }
 
+#if CONFIG_MUSE_K10_CAMERA
+// Console-only diagnostic: run one capture through the full board path
+// (sensor -> JPEG -> serial forensic dump -> panel display) without a Muse
+// round trip, so the frame can be inspected on the serial log while the VM
+// link sits idle. The noise-tunnel result path is not involved.
+static bool console_camera_output_ok(void) {
+    return true;   // the physical console is the proof: it needs a cable.
+}
+
+static void console_camera_capture_task(void *arg) {
+    (void)arg;
+    cJSON *result = k10_camera_local_command(console_camera_output_ok, image_fetch_draw_local_jpeg);
+    if (!result) {
+        printf("@camera_capture error no-result\n");
+    } else if (!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(result, "ok"))) {
+        cJSON *failure = cJSON_GetObjectItemCaseSensitive(result, "error");
+        cJSON *code = failure ? cJSON_GetObjectItemCaseSensitive(failure, "code") : NULL;
+        cJSON *message = failure ? cJSON_GetObjectItemCaseSensitive(failure, "message") : NULL;
+        printf("@camera_capture error %s: %s\n",
+               code && code->valuestring ? code->valuestring : "?",
+               message && message->valuestring ? message->valuestring : "?");
+    } else {
+        cJSON *payload = cJSON_GetObjectItemCaseSensitive(result, "payload");
+        cJSON *width = cJSON_GetObjectItemCaseSensitive(payload, "width");
+        cJSON *height = cJSON_GetObjectItemCaseSensitive(payload, "height");
+        cJSON *bytes = cJSON_GetObjectItemCaseSensitive(payload, "bytes");
+        cJSON *displayed = cJSON_GetObjectItemCaseSensitive(payload, "displayed");
+        printf("@camera_capture ok %dx%d %d bytes displayed=%s\n",
+               width ? width->valueint : 0, height ? height->valueint : 0,
+               bytes ? bytes->valueint : 0, cJSON_IsTrue(displayed) ? "yes" : "no");
+    }
+    if (result) cJSON_Delete(result);
+    fflush(stdout);
+    vTaskDelete(NULL);
+}
+
+#endif
 bool sdk_token_console_command(const char *line) {
     if (proxy_command(line)) return true;
+#if CONFIG_MUSE_K10_CAMERA
+    if (!strcmp(line, "camera_capture")) {
+        if (xTaskCreate(console_camera_capture_task, "cam_console",
+                        K10_CAMERA_WORKER_STACK, NULL, 3, NULL) == pdPASS) {
+            printf("@camera_capture started\n");
+        } else {
+            printf("@camera_capture error task-create\n");
+        }
+        fflush(stdout);
+        return true;
+    }
+#endif
+
     if (!strcmp(line, "version")) {
         // The web flasher reads the version back before it says Done.
         printf("@version %s\n", esp_app_get_description()->version);

@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class ReplyAudioGap(unittest.TestCase):
     def test_reply_loop(self):
         source = (ROOT / 'components/muse/muse_voice.c').read_text()
-        start = source.index('static bool hatch_reply(')
+        start = source.index('static bool hatch_reply_result(')
         reply = source[start:source.index('\n}\n', start) + 3]   # hatch_reply() alone
         ui = (ROOT / 'components/muse/muse_ui.c').read_text()
         pose = ui[ui.index('    muse_pose_t pose = {'):]
@@ -104,10 +104,15 @@ size_t muse_hatch_turn_read(int16_t *buf,size_t frames,int wait_ms) {
 }
 static float muse_audio_level(const int16_t *buf,size_t n) { (void)buf; (void)n; return 0; }
 static void muse_audio_write_end(void) {}   /* the speech chain's tail */
-static void muse_audio_write(const int16_t *buf,size_t n) {
+#define ESP_OK 0
+static bool muse_motion_quiet(void) {return scenario==4;}
+static int muse_settings_volume(void) {return 70;}
+static bool muse_settings_speaker_on(void) {return true;}
+static int muse_audio_write(const int16_t *buf,size_t n) {
     (void)buf; (void)n;
     if (step!=1 && step!=4) silence_writes++;
     now+=20000;
+    return scenario==3 ? -1 : 0;
 }
 float muse_turn_progress(size_t played,int *message) {
     *message=played>320 ? 1 : 0;
@@ -124,14 +129,16 @@ int main(void) {
     assert(pose_mode(MUSE_MODE_THINKING)==MUSE_MODE_THINKING);
     atomic_store(&s_reply_waiting,false);
     assert(pose_mode(MUSE_MODE_SPEAKING)==MUSE_MODE_SPEAKING);
-    for (scenario=0;scenario<3;scenario++) {
+    for (scenario=0;scenario<5;scenario++) {
         step=0; now=1000000; progress=0; captions=0; silence_writes=0;
         bool delivered=false;
-        bool interrupted=hatch_reply(&delivered,"SENDING VOICE NOTE");
+        bool playback_ok=true;
+        bool interrupted=hatch_reply_result(&delivered,"SENDING VOICE NOTE",&playback_ok);
+        assert(playback_ok==(scenario==0));
         assert(interrupted==(scenario==1));
         assert(!atomic_load(&s_reply_waiting));
         assert(silence_writes>=2 && captions>0);
-        if (scenario==0) assert(delivered && progress==1);
+        if (scenario==0 || scenario>=3) assert(delivered && progress==1);
         else assert(progress==0);
     }
 }

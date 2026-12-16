@@ -33,7 +33,7 @@
 #include "cJSON.h"
 
 #include "esp_heap_caps.h"
-#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA
+#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA || CONFIG_MUSE_K10_CAMERA
 #include "freertos/idf_additions.h"
 #endif
 #include "esp_timer.h"
@@ -80,6 +80,10 @@
 #include "noise_device_key_auth.h"
 #include "noise_device_key_time.h"
 #include "image_fetch.h"
+#if CONFIG_MUSE_K10_CAMERA
+#include "camera/k10_camera.h"
+#include "camera/k10_camera_config.h"
+#endif
 #include "noise_tunnel.h"
 #include "led_status.h"
 #include "session_image.h"
@@ -95,6 +99,9 @@
 #include "error_report.h"
 #if CONFIG_HOMEHUB_VOICE
 #include "voice.h"
+#endif
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+#include "sensors/k10_sensors.h"
 #endif
 #if CONFIG_HOMEHUB_SENSECAP_SENSORS
 #include "sensecap_sensors.h"
@@ -2859,7 +2866,7 @@ static void draw_url_done(const image_fetch_result_t *r, void *user) {
 }
 #endif
 
-#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA
+#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA || CONFIG_MUSE_K10_CAMERA
 typedef struct {
     noise_ctrl_session_generation_t session_generation;
     char request_id[64];
@@ -2881,6 +2888,9 @@ static bool camera_output_ok(void) {
 
 static void watcher_camera_capture_task(void *arg) {
     watcher_camera_task_args_t *args = arg;
+#if CONFIG_MUSE_K10_CAMERA
+    cJSON *result = k10_camera_command(camera_output_ok, image_fetch_draw_local_jpeg);
+#else
     char *image = NULL;
     const char *error = NULL;
     cJSON *result = cJSON_CreateObject();
@@ -2903,6 +2913,7 @@ static void watcher_camera_capture_task(void *arg) {
         cJSON_AddStringToObject(failure, "message", error ? error : "camera capture failed");
     }
     free(image);
+#endif
     noise_ctrl_send_command_result(args->session_generation, args->request_id, result);
     free(args);
     stack_monitor_record(NULL);
@@ -3477,7 +3488,7 @@ static cJSON *on_ws_command(
         return mg_face_command(params, request_id, session_generation);
     }
 #endif
-#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA
+#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA || CONFIG_MUSE_K10_CAMERA
     if (strcmp(command, "camera.capture") == 0) {
         if (!camera_output_ok()) {
             return command_error("proof_required", "camera output needs this connection's token proof");
@@ -3499,6 +3510,19 @@ static cJSON *on_ws_command(
 #if CONFIG_HOMEHUB_VOICE
     if (strcmp(command, "voice.configure") == 0) {
         return voice_configure_command(params);
+    }
+#endif
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+    if (strcmp(command, "sensors.read") == 0) {
+        return k10_sensors_command();
+    }
+    if (strcmp(command, "desk_lamp.on") == 0 ||
+        strcmp(command, "desk_lamp.off") == 0 ||
+        strcmp(command, "desk_lamp.status") == 0) {
+        if (params && (!cJSON_IsObject(params) || params->child)) {
+            return command_error("invalid_params", "Desk lamp commands take no parameters");
+        }
+        return k10_lamp_command(command);
     }
 #endif
 #if CONFIG_HOMEHUB_SENSECAP_SENSORS

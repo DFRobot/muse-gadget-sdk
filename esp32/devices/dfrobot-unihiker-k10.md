@@ -14,9 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
-# DFRobot UNIHIKER K10
+# DFRobot UNIHIKER K10 Full
 
-Basic board support for the UNIHIKER K10: ESP32-S3, 16 MB flash, 8 MB octal
+The K10 Full firmware targets the UNIHIKER K10: ESP32-S3, 16 MB flash, 8 MB octal
 PSRAM and a 2.8-inch 240x320 ILI9341 display. This port uses the SDK's existing
 pairing, Wi-Fi, voice-input, reply-caption and menu flows.
 
@@ -29,20 +29,37 @@ pairing, Wi-Fi, voice-input, reply-caption and menu flows.
 
 - Phone pairing and Wi-Fi through the Muse app.
 - Animated display and text replies.
-- A-button voice input and pairing confirmation; B-button menu controls.
+- Voice notes and hands-free calls in the same build. Press B to open the menu and A to select **Live call**. Press A again to hang up.
 - ES7243E microphone and NS4168 speaker drivers using the existing audio path.
 - Three RGB LEDs for setup, connection, recording, thinking and errors.
 
-DFRobot also maintains a separate
-[full-feature firmware branch](https://github.com/DFRobot/muse-gadget-sdk/tree/muse-unihiker-k10-full)
-with sensors, camera capture and other extras. It is not part of this SDK and
-its features are not covered here; follow the instructions below for this port.
+
+## What changed in K10 Full?
+
+The `muse-unihiker-k10-full` branch now enables real-time voice by default (`CONFIG_MUSE_REALTIME_VOICE=y`). The table compares this build with the [previous Full guide at `1a5e75d`](https://github.com/DFRobot/muse-gadget-sdk/blob/1a5e75d9188b2f486c01c4b0fee9510c9a3304d5/esp32/devices/dfrobot-unihiker-k10.md).
+
+| Task | Full at `1a5e75d` | Current Full |
+|---|---|---|
+| Talk to Muse | Hold A to record and release to send a voice note. | Keep voice notes or select **Live call** for a hands-free conversation. Press A to hang up. |
+| Get a reminder | High humidity triggers a message to Muse. | Enable **Light care** and set **Low light lux**. After three seconds below the threshold, K10 asks Muse for a spoken check-in. |
+| Answer a reminder | Send a new voice note. | When the spoken check-in finishes, K10 starts a call without a second greeting. The call ends if no speech is detected within 30 seconds of connection. |
+| Control a desk lamp | No dedicated P0 lamp commands. | Ask during a live call to turn the lamp on or off. Muse can also query the output state. |
+| Use the camera | Ask Muse to identify an object. | Capture and share a photo, display it full-screen and return to the photo during a call. |
+
+### Try the desk lamp
+
+Connect a compatible active-high relay module to P0 (GPIO1). The output starts low. Low light alone never turns the lamp on. In a live call, say “帮我开灯” or “帮我关灯”. The firmware requires a matching recent voice request before it accepts `desk_lamp.on` or `desk_lamp.off`. The lamp stays on after hang-up until switched off or the board restarts. `desk_lamp.status` reports the GPIO output, not a measurement of the lamp.
+
+If Muse sends a command before the speech transcript arrives, K10 rejects it. Repeat the request once the call is ready. To trigger another check-in, restore the light above the reset level (1.2 × threshold + 10 lux), then dim it again.
+
 
 ## Build and flash
 
 Use ESP-IDF v6.0.3 and run commands from `esp32/`. The included USB data cable
 connects to the ESP32-S3's native USB Serial/JTAG (`303a:1001`). Several ESP32
 boards share that ID; verify the board and port before flashing.
+
+When upgrading from an older build, use a fresh build directory or check that `CONFIG_MUSE_REALTIME_VOICE=y` in `build-muse-dfrobot-unihiker-k10/sdkconfig`. An existing configuration can override the board defaults.
 
 ### 1. Configure your SDK Token
 
@@ -105,8 +122,7 @@ NVS. See the [SDK flashing instructions](../README.md).
 ## Use
 
 DFRobot's [K10 Muse walkthrough](https://www.unihiker.com/wiki/K10/Playground/muse_unihiker_k10/)
-also demonstrates its full-feature firmware; this port supports the functions
-listed under **Included functionality**.
+shows the setup process. For the current Full firmware, use the build and flash instructions above.
 
 Enable Developer mode in the Muse phone app, add K10, press A to confirm,
 and configure Wi-Fi. Hold A while speaking and release it to send. Muse's
@@ -123,7 +139,7 @@ breathing red for errors.
 |---|---|
 | ILI9341 LCD | SPI MOSI21, SCLK12, CS14, DC13; no touch |
 | XL9535 | I2C SDA47/SCL48, address 0x20 |
-| Backlight / unused camera reset | Expander bits 0 / 1 |
+| Backlight / camera reset | Expander bits 0 / 1 |
 | A / B | Expander bits 12 / 2, active low |
 | ES7243E ADC | MCLK3, BCLK0, WS38, DIN39; address probed in 0x10–0x17 |
 | NS4168 speaker | Shared I2S clocks, DOUT45 |
@@ -133,10 +149,4 @@ BOOT/GPIO0 is an I2S clock, so use A for talking. Backlight control is on/off;
 brightness percentages do not provide PWM dimming. Screen sleep can be woken
 by A/B. Power Off enters deep sleep; press BOOT on the back (or RESET) to
 turn it back on. There is no
-battery gauge. Sensors, camera, TF card and original offline AI models are
-not integrated in this profile.
-
-The board driver derives from the K10 adapter exercised on hardware in the
-full-feature firmware. The basic firmware was also successfully built and
-flashed to K10. On-device testing confirmed that conversation, button
-interactions and screen display all work correctly.
+battery gauge.

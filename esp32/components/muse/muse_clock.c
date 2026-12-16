@@ -34,6 +34,10 @@ static int16_t s_offset;
 static uint8_t s_flags;
 static int16_t s_saved_offset;   /* what NVS holds */
 static uint8_t s_saved_flags;
+/* The offset below has a source a caller can trust: a phone sent it, or NVS
+ * kept one. Zero is a real offset (UTC), so this flag is the only way to tell
+ * "UTC" from "no offset ever arrived". */
+static bool s_offset_known;
 static bool s_loaded;
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -49,6 +53,7 @@ static void load(void)
         uint8_t fl;
         if (nvs_get_i16(h, "off", &off) == ESP_OK) {
             s_offset = s_saved_offset = off;
+            s_offset_known = true;
         }
         if (nvs_get_u8(h, "flags", &fl) == ESP_OK) {
             s_flags = s_saved_flags = fl;
@@ -69,6 +74,7 @@ void muse_clock_set(int64_t unix_ms, bool has_offset, int16_t offset_min, bool h
     portENTER_CRITICAL(&s_mux);
     if (has_offset) {
         s_offset = offset_min;
+        s_offset_known = true;
     }
     if (has_flags) {
         s_flags = flags;
@@ -117,6 +123,17 @@ bool muse_clock_local(struct tm *out)
     time_t t = (time_t)(ms / 1000) + (time_t)off * 60;
     gmtime_r(&t, out);
     return true;
+}
+
+bool muse_clock_offset_known(void)
+{
+    load();
+    return s_offset_known;
+}
+
+bool muse_clock_local_verified(struct tm *out)
+{
+    return muse_clock_offset_known() && muse_clock_local(out);
 }
 
 bool muse_clock_24h(void)

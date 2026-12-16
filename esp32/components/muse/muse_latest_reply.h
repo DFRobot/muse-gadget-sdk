@@ -25,6 +25,10 @@ void muse_latest_reply_build(lv_obj_t *tileview, muse_latest_reply_font_t font_f
 lv_obj_t *muse_latest_reply_tile(void);
 void muse_latest_reply_set_visible(bool visible);
 void muse_latest_reply_tick(void);
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_LATEST_REPLY
+void muse_latest_reply_open(void);
+bool muse_latest_reply_key(bool back);
+#endif
 
 #if LV_USE_SNAPSHOT
 /* Serial bench requests, queued for the LVGL task; false for unknown keys. */

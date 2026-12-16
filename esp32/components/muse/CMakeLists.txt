@@ -226,7 +226,18 @@ if(CONFIG_MUSE_ENABLED)
             list(APPEND srcs "boards/mosaico_camera.c")
         endif()
     elseif(CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10)
-        list(APPEND srcs "boards/board_dfrobot_unihiker_k10.c")
+        list(APPEND srcs "boards/board_dfrobot_unihiker_k10.c"
+            "sensors/k10_sensors.c"
+            "sensors/events/muse_event_sender.c"
+            "sensors/k10_catalog.c"
+            "sensors/sensor_manager.c"
+            "sensors/drivers/sensor_i2c.c"
+            "sensors/drivers/aht20.c"
+            "sensors/drivers/ltr303.c"
+            "sensors/drivers/sc7a20h.c")
+        if(CONFIG_MUSE_K10_CAMERA)
+            list(APPEND srcs "camera/k10_camera.c" "camera/k10_photo_upload.c" "camera/drivers/gc2145.c")
+        endif()
     elseif(CONFIG_MUSE_BOARD_AIPI)
         list(APPEND srcs "boards/board_aipi.c")
     elseif(CONFIG_MUSE_BOARD_ATK_DNESP32S3_BOX)

@@ -18,9 +18,7 @@
 #include "muse_theme_lvgl.h"
 
 #include <string.h>
-#if LV_USE_SNAPSHOT
 #include <stdatomic.h>
-#endif
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -28,11 +26,28 @@
 #include "muse_review.h"
 #include "muse_text.h"
 #include "muse_ui.h"
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_LATEST_REPLY
+#include "muse_state.h"
+#include "muse_link.h"
+#include "muse_voice.h"
+#endif
 
 static lv_obj_t *s_tile, *s_scroll, *s_label, *s_new, *s_previous_label;
 static char *s_display, *s_previous_display;
 static bool s_transition;
 static bool s_visible;
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_LATEST_REPLY
+static atomic_bool s_key_visible;
+static atomic_int s_key_action;
+enum { REPLY_OPEN = 1, REPLY_BACK, REPLY_DOWN };
+void muse_latest_reply_open(void) { atomic_store(&s_key_action, REPLY_OPEN); }
+bool muse_latest_reply_key(bool back)
+{
+    if (!atomic_load(&s_key_visible)) return false;
+    atomic_store(&s_key_action, back ? REPLY_BACK : REPLY_DOWN);
+    return true;
+}
+#endif
 static uint32_t s_revision;
 static muse_latest_reply_font_t s_font_for;
 #if LV_USE_SNAPSHOT
@@ -167,7 +182,14 @@ static void new_reply_cb(lv_event_t *event)
 void muse_latest_reply_build(lv_obj_t *tileview, muse_latest_reply_font_t font_for)
 {
     s_font_for = font_for;
-    s_tile = lv_tileview_add_tile(tileview, 0, 0, LV_DIR_RIGHT);
+    s_tile = tileview ? lv_tileview_add_tile(tileview, 0, 0, LV_DIR_RIGHT)
+                      : lv_obj_create(lv_screen_active());
+    if (!tileview) {
+        lv_obj_remove_style_all(s_tile);
+        lv_obj_remove_flag(s_tile, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_size(s_tile, LV_PCT(100), LV_PCT(100));
+        lv_obj_add_flag(s_tile, LV_OBJ_FLAG_HIDDEN);
+    }
     muse_theme_set_style_bg_color(s_tile, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(s_tile, LV_OPA_COVER, 0);
     lv_obj_set_scrollbar_mode(s_tile, LV_SCROLLBAR_MODE_OFF);
@@ -176,12 +198,12 @@ void muse_latest_reply_build(lv_obj_t *tileview, muse_latest_reply_font_t font_f
     lv_label_set_text(title, muse_lang_menu("LATEST REPLY"));
     lv_obj_set_style_text_font(title, muse_lang_label_font(lv_label_get_text(title), &lv_font_unscii_16), 0);
     muse_theme_set_style_text_color(title, lv_color_hex(0x8b84a8), 0);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 55);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, tileview ? 55 : 12);
 
     s_scroll = lv_obj_create(s_tile);
     lv_obj_remove_style_all(s_scroll);
-    lv_obj_set_size(s_scroll, 320, 280);
-    lv_obj_align(s_scroll, LV_ALIGN_TOP_MID, 0, 106);
+    lv_obj_set_size(s_scroll, tileview ? 320 : LV_PCT(96), tileview ? 280 : LV_PCT(76));
+    lv_obj_align(s_scroll, LV_ALIGN_TOP_MID, 0, tileview ? 106 : 41);
     lv_obj_set_scroll_dir(s_scroll, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(s_scroll, LV_SCROLLBAR_MODE_ACTIVE);
     lv_obj_remove_flag(s_scroll, LV_OBJ_FLAG_SCROLL_ELASTIC);
@@ -198,9 +220,16 @@ void muse_latest_reply_build(lv_obj_t *tileview, muse_latest_reply_font_t font_f
     lv_obj_set_style_text_line_space(s_label, 6, 0);
     lv_obj_set_style_text_align(s_label, LV_TEXT_ALIGN_LEFT, 0);
     lv_label_set_text(s_label, muse_lang_menu("No reply yet"));
+    if (!tileview) lv_obj_set_width(s_label, LV_PCT(100));
     lv_obj_remove_flag(s_label, LV_OBJ_FLAG_CLICKABLE);
 
 
+    if (!tileview) {
+        lv_obj_t *keys = lv_label_create(s_tile);
+        lv_label_set_text(keys, "A: Back    B: Next");
+        muse_theme_set_style_text_color(keys, lv_color_hex(0xd8d2ff), 0);
+        lv_obj_align(keys, LV_ALIGN_BOTTOM_MID, 0, -10);
+    }
     s_new = lv_button_create(s_tile);
     lv_obj_set_size(s_new, 190, 42);
     lv_obj_align(s_new, LV_ALIGN_TOP_MID, 0, 372);
@@ -235,6 +264,25 @@ void muse_latest_reply_set_visible(bool visible)
 
 void muse_latest_reply_tick(void)
 {
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_LATEST_REPLY
+    int key = atomic_exchange(&s_key_action, 0);
+    if (s_tile) {
+        if (muse_state_asleep() || muse_voice_in_call() || muse_link_state() == MUSE_LINK_CONFIRM || key == REPLY_BACK) {
+            lv_obj_add_flag(s_tile, LV_OBJ_FLAG_HIDDEN);
+            s_visible = false;
+            atomic_store(&s_key_visible, false);
+        } else if (key == REPLY_OPEN) {
+            load_reply();
+            lv_obj_move_foreground(s_tile);
+            lv_obj_remove_flag(s_tile, LV_OBJ_FLAG_HIDDEN);
+            s_visible = true;
+            atomic_store(&s_key_visible, true);
+        } else if (key == REPLY_DOWN && s_visible) {
+            lv_obj_scroll_by(s_scroll, 0, -lv_obj_get_content_height(s_scroll) + 24, LV_ANIM_OFF);
+        }
+        return;
+    }
+#endif
 #if LV_USE_SNAPSHOT
     int action = atomic_exchange(&s_bench_action, 0);
     if (action && s_tile) {

@@ -126,6 +126,21 @@ void muse_settings_set_text_size_default(int size);
 bool muse_settings_wifi_on(void);
 bool muse_settings_ble_on(void);
 /* StopWatch: false selects realtime PTT; true selects voice notes only. */
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+bool muse_settings_light_care(void);
+unsigned muse_settings_light_lux(void);
+void muse_settings_set_light_care(bool on);
+void muse_settings_set_light_lux(unsigned lux);
+bool muse_settings_call_greeting(void);
+void muse_settings_set_call_greeting(bool on);
+bool muse_settings_call_aec(void);
+void muse_settings_set_call_aec(bool on);
+#endif
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+#define MUSE_REPLY_GAIN_COUNT 4
+unsigned muse_settings_reply_gain(void);
+void muse_settings_set_reply_gain(unsigned preset);
+#endif
 bool muse_settings_voice_notes(void);
 void muse_settings_set_voice_notes(bool on);
 #if CONFIG_MUSE_WAKEWORD_ENABLE

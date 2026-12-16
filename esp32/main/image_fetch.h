@@ -18,6 +18,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "sdkconfig.h"
 
@@ -81,6 +82,9 @@ bool image_fetch_start_vm(const char *path, int row, image_fetch_done_cb done,
 // one-download slot, so no download starts until image_fetch_release(); false
 // while a download runs. image_fetch_drawn() counts the bands downloads have
 // drawn: a change means an image went up.
+#if CONFIG_MUSE_K10_CAMERA
+bool image_fetch_draw_local_jpeg(const uint8_t *jpeg, size_t size);
+#endif
 bool image_fetch_claim(void);
 #if CONFIG_MUSE_AVATAR_SYNC
 #if CONFIG_HOMEHUB_DISPLAY_COMMANDS

@@ -75,11 +75,22 @@ static const char *TAG = "muse_menu";
  */
 typedef enum {
     ITEM_VOLUME,
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+    ITEM_VOICE_BOOST,
+#endif
     ITEM_SPEAKER,
     ITEM_BRIGHTNESS,
     ITEM_MIC,
 #if CONFIG_MUSE_WAKEWORD_ENABLE
     ITEM_WAKE,
+#endif
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    ITEM_LIGHT_CARE,
+    ITEM_LIGHT_LUX,
+    ITEM_CALL_GREETING,
+#if CONFIG_MUSE_VOICE_SOFTWARE_AEC
+    ITEM_CALL_AEC,
+#endif
 #endif
     ITEM_SLEEP,
 #if CONFIG_MUSE_SMALL_FULL_REPLY
@@ -108,11 +119,22 @@ typedef enum {
 
 static const char *const ITEM_NAMES[ITEM_COUNT] = {
     [ITEM_VOLUME] = "Volume",
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+    [ITEM_VOICE_BOOST] = "Voice boost",
+#endif
     [ITEM_SPEAKER] = "Speaker",
     [ITEM_BRIGHTNESS] = "Brightness",
     [ITEM_MIC] = "Mic gain",
 #if CONFIG_MUSE_WAKEWORD_ENABLE
     [ITEM_WAKE] = "Wake word",
+#endif
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    [ITEM_LIGHT_CARE] = "Light care",
+    [ITEM_LIGHT_LUX] = "Low light lux",
+    [ITEM_CALL_GREETING] = "Call greeting",
+#if CONFIG_MUSE_VOICE_SOFTWARE_AEC
+    [ITEM_CALL_AEC] = "Echo cancel",
+#endif
 #endif
     [ITEM_SLEEP] = "Auto-sleep",
 #if CONFIG_MUSE_SMALL_FULL_REPLY
@@ -141,11 +163,22 @@ static const char *const ITEM_NAMES[ITEM_COUNT] = {
 /* What the talk button does on each row. */
 static const char *const ITEM_ACTIONS[ITEM_COUNT] = {
     [ITEM_VOLUME] = "Change",
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+    [ITEM_VOICE_BOOST] = "Change",
+#endif
     [ITEM_SPEAKER] = "Toggle",
     [ITEM_BRIGHTNESS] = "Change",
     [ITEM_MIC] = "Change",
 #if CONFIG_MUSE_WAKEWORD_ENABLE
     [ITEM_WAKE] = "Toggle",
+#endif
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    [ITEM_LIGHT_CARE] = "Toggle",
+    [ITEM_LIGHT_LUX] = "Change",
+    [ITEM_CALL_GREETING] = "Toggle",
+#if CONFIG_MUSE_VOICE_SOFTWARE_AEC
+    [ITEM_CALL_AEC] = "Toggle",
+#endif
 #endif
     [ITEM_SLEEP] = "Change",
 #if CONFIG_MUSE_SMALL_FULL_REPLY
@@ -310,6 +343,13 @@ static void value_text(int item, char *buf, size_t n)
     case ITEM_VOLUME:
         snprintf(buf, n, "%d%%", muse_settings_volume());
         break;
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+    case ITEM_VOICE_BOOST: {
+        static const char *const labels[MUSE_REPLY_GAIN_COUNT] = {"Original", "+10 dB", "+18 dB", "+24 dB"};
+        strlcpy(buf, labels[muse_settings_reply_gain()], n);
+        break;
+    }
+#endif
     case ITEM_SPEAKER:
         strlcpy(buf, muse_settings_speaker_on() ? "On" : "Off", n);
         break;
@@ -323,6 +363,22 @@ static void value_text(int item, char *buf, size_t n)
     case ITEM_WAKE:
         strlcpy(buf, muse_wakeword_enabled() ? "On" : "Off", n);
         break;
+#endif
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    case ITEM_LIGHT_CARE:
+        strlcpy(buf, muse_settings_light_care() ? "On" : "Off", n);
+        break;
+    case ITEM_LIGHT_LUX:
+        snprintf(buf, n, "%u lux", muse_settings_light_lux());
+        break;
+    case ITEM_CALL_GREETING:
+        strlcpy(buf, muse_settings_call_greeting() ? "On" : "Off", n);
+        break;
+#if CONFIG_MUSE_VOICE_SOFTWARE_AEC
+    case ITEM_CALL_AEC:
+        strlcpy(buf, muse_settings_call_aec() ? "On" : "Off", n);
+        break;
+#endif
 #endif
     case ITEM_SLEEP:
         strlcpy(buf, sleep_name(muse_settings_sleep_s()), n);
@@ -567,6 +623,12 @@ static void activate(int item, int direction)
         muse_settings_set_volume(value_step(VOLUME_STEPS, COUNT(VOLUME_STEPS), muse_settings_volume(), direction));
         muse_voice_request_chirp();
         break;
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+    case ITEM_VOICE_BOOST:
+        muse_settings_set_reply_gain((muse_settings_reply_gain() + MUSE_REPLY_GAIN_COUNT + direction) %
+                                     MUSE_REPLY_GAIN_COUNT);
+        break;
+#endif
     case ITEM_SPEAKER:
         muse_settings_set_speaker_on(!muse_settings_speaker_on());
         break;
@@ -580,6 +642,26 @@ static void activate(int item, int direction)
     case ITEM_WAKE:
         muse_wakeword_set_enabled(!muse_wakeword_enabled());
         break;
+#endif
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    case ITEM_LIGHT_CARE:
+        muse_settings_set_light_care(!muse_settings_light_care());
+        break;
+    case ITEM_LIGHT_LUX: {
+        int lux = (int)muse_settings_light_lux() + (direction < 0 ? -10 : 10);
+        if (lux > 2000) lux = 10;
+        if (lux < 10) lux = 2000;
+        muse_settings_set_light_lux((unsigned)lux);
+        break;
+    }
+    case ITEM_CALL_GREETING:
+        muse_settings_set_call_greeting(!muse_settings_call_greeting());
+        break;
+#if CONFIG_MUSE_VOICE_SOFTWARE_AEC
+    case ITEM_CALL_AEC:
+        muse_settings_set_call_aec(!muse_settings_call_aec());
+        break;
+#endif
 #endif
     case ITEM_SLEEP:
         muse_settings_set_sleep_s(value_step(SLEEP_STEPS, COUNT(SLEEP_STEPS), muse_settings_sleep_s(), direction));
