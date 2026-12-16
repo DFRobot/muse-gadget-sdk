@@ -8,6 +8,19 @@ This guide covers the **Muse K10 full firmware**. If it is already installed on 
 
 For the minimal board port, see the [basic branch guide](https://github.com/DFRobot/muse-gadget-sdk/blob/muse-unihiker-k10-basic/esp32/devices/dfrobot-unihiker-k10.md). Build instructions, hardware wiring, and module details are available in the [developer reference](#13-developer-reference) below.
 
+## Full or Realtime?
+
+The setup and downloads below are for **Full**. Keep this version for humidity reminders. For hands-free calls and voice-controlled lighting, build the separate **Realtime** firmware from the linked community fork.
+
+| Task | Full (this branch) | Realtime (separate build) |
+| --- | --- | --- |
+| Talk to Muse | Hold A to record, then release to send. | Keep voice notes or select **Live call** for hands-free conversation. Press A to hang up. |
+| Receive a reminder | A high humidity reading triggers a message to Muse. | With **Light care** enabled, three seconds below the light threshold trigger a spoken check-in. A call follows playback and ends after 30 seconds without an initial response. |
+| Use the camera | Take a photo and ask Muse to identify an object. | Capture and share photos, view them full-screen and return to a photo during a call. |
+| Control a lamp | No dedicated lamp commands. | Connect a compatible active-high relay module to P0 (GPIO1). During a call, explicitly ask Muse to switch the lamp on or off. Low light alone never turns it on. |
+
+Realtime uses ESP-IDF 6.0.3. See the [Realtime build and usage guide](https://github.com/ZRZ-0805/muse-gadget-sdk/blob/b48912d0c798b73f4e8a9bfc74bf59930bee213e/esp32/devices/dfrobot-unihiker-k10.md) or [download the pinned source ZIP](https://github.com/ZRZ-0805/muse-gadget-sdk/archive/b48912d0c798b73f4e8a9bfc74bf59930bee213e.zip). The ZIP contains source code, not a flashable image.
+
 ## 1. Before you start
 
 For usage instructions and demonstrations on the UNIHIKER website, see the [K10 Muse walkthrough](https://www.unihiker.com/wiki/K10/Playground/muse_unihiker_k10/).
