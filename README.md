@@ -16,6 +16,8 @@ limitations under the License.
 
 # Muse Gadgets
 
+**UNIHIKER K10:** [Compare Full and Realtime firmware](esp32/devices/dfrobot-unihiker-k10.md#full-or-realtime) before choosing a build.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/images/muse-gadgets-dark.png">
