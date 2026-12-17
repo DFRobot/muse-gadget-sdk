@@ -151,8 +151,8 @@ const char *k10_camera_description(void)
 {
     return "Take a fresh photo of what the UNIHIKER K10 camera is pointing at. "
         "Use when the user asks you to look at or identify an object or read visible text. "
-        "Returns one " STRINGIFY_VALUE(K10_CAMERA_WIDTH) "x" STRINGIFY_VALUE(K10_CAMERA_HEIGHT)
-        " JPEG uploaded directly as a Muse chat image. Returns payload.message_id after server acknowledgement, "
+        "Returns one up-to " STRINGIFY_VALUE(K10_CAMERA_WIDTH) "x" STRINGIFY_VALUE(K10_CAMERA_HEIGHT)
+        " JPEG (smaller if memory is tight) uploaded directly as a Muse chat image. Returns payload.message_id after server acknowledgement, "
         "format chat-image, width, height and bytes; no base64 transcription or manual saving is needed. "
         "Use the uploaded chat image. Never recapture automatically after an unconfirmed upload. Only captures when invoked; "
         "the user should keep the camera aimed until the photo is taken.";

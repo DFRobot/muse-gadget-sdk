@@ -51,7 +51,7 @@ static esp_err_t capture(camera_frame_t *out)
     if (err != ESP_OK) return err;
     vTaskDelay(pdMS_TO_TICKS(K10_CAMERA_RESET_RELEASE_MS));
 
-    const camera_config_t config = {
+    camera_config_t config = {
         .pin_pwdn = -1, .pin_reset = -1, .pin_xclk = K10_CAMERA_PIN_XCLK,
         .pin_sccb_sda = -1, .pin_sccb_scl = -1, .sccb_i2c_port = I2C_NUM_0,
         .pin_d0 = K10_CAMERA_PIN_D0, .pin_d1 = K10_CAMERA_PIN_D1, .pin_d2 = K10_CAMERA_PIN_D2, .pin_d3 = K10_CAMERA_PIN_D3,
@@ -69,19 +69,33 @@ static esp_err_t capture(camera_frame_t *out)
     ESP_LOGI(TAG, "start capture: internal free=%u largest=%u",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-    const size_t frame_need = K10_CAMERA_WIDTH * K10_CAMERA_HEIGHT * 2 + 4096;
-    const int64_t memory_deadline = esp_timer_get_time() + 4000000;
-    while (heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) < frame_need &&
-           esp_timer_get_time() < memory_deadline) {
-        vTaskDelay(pdMS_TO_TICKS(50));
+    /* A voice note or call can hold ~480 KB of PSRAM, so the full-size frame
+     * may not fit. Step down through the sizes instead of failing outright:
+     * QVGA needs only ~154 KB and still answers "what is this module". */
+    static const struct { framesize_t size; unsigned width, height; } candidates[] = {
+        { FRAMESIZE_VGA, 640, 480 },
+        { FRAMESIZE_QVGA, 320, 240 },
+    };
+    int chosen = -1;
+    for (size_t i = 0; i < sizeof candidates / sizeof candidates[0]; ++i) {
+        const size_t frame_need = candidates[i].width * candidates[i].height * 2 + 4096;
+        const int64_t memory_deadline = esp_timer_get_time() + 4000000;
+        while (heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) < frame_need &&
+               esp_timer_get_time() < memory_deadline) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+        const unsigned largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if ((unsigned)largest >= frame_need) { chosen = (int)i; break; }
+        ESP_LOGW(TAG, "PSRAM short for %ux%u (largest=%u need=%u), stepping down",
+                 candidates[i].width, candidates[i].height, largest, (unsigned)frame_need);
     }
-    ESP_LOGI(TAG, "PSRAM before init: free=%u largest=%u frame_need=%u",
+    if (chosen < 0) { err = ESP_ERR_NO_MEM; goto done; }
+    ESP_LOGI(TAG, "PSRAM before init: free=%u largest=%u frame_need=%u at %ux%u",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT),
-             (unsigned)frame_need);
-    if (heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) < frame_need) {
-        err = ESP_ERR_NO_MEM; goto done;
-    }
+             (unsigned)(candidates[chosen].width * candidates[chosen].height * 2 + 4096),
+             candidates[chosen].width, candidates[chosen].height);
+    config.frame_size = candidates[chosen].size;
     err = esp_camera_init(&config);
     if (err != ESP_OK) goto done; /* Driver cleans up its failed init. */
     started = true;
@@ -130,8 +144,8 @@ static esp_err_t capture(camera_frame_t *out)
             vTaskDelay(pdMS_TO_TICKS(K10_CAMERA_WARMUP_DELAY_MS));
         }
     }
-    if (fb->format != PIXFORMAT_RGB565 || fb->width != K10_CAMERA_WIDTH ||
-        fb->height != K10_CAMERA_HEIGHT || fb->len != fb->width * fb->height * 2) {
+    if (fb->format != PIXFORMAT_RGB565 || (int)fb->width != candidates[chosen].width ||
+        (int)fb->height != candidates[chosen].height || fb->len != fb->width * fb->height * 2) {
         err = ESP_ERR_INVALID_SIZE;
         goto done;
     }
