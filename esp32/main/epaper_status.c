@@ -24,6 +24,7 @@
 // the refresh, so photos keep their tones and the inks themselves stay exact.
 
 #include "led_status.h"
+#include "muse_bootguard.h"
 #include "epd_panel.h"
 #include "sdkconfig.h"
 
@@ -43,6 +44,10 @@
 static const char *TAG = "link.led";
 
 // ---- Pixels (host-tested) ---------------------------------------------------
+
+static inline uint16_t rgb565_from_be(const uint8_t *src) {
+    return (uint16_t)((uint16_t)src[0] << 8 | src[1]);
+}
 
 // Gray level of a native RGB565 pixel, 0 (black) to 255 (white).
 static inline uint8_t luma565(uint16_t px) {
@@ -85,8 +90,36 @@ static inline void dither_frame(const uint8_t *gray, uint8_t *bits, int w, int h
     }
 }
 
-// The Spectra 6 inks: the controller's 4-bit code and the colour dithered to
-// it. Black and white come first and win ties.
+static void dither_gray4(const uint8_t *gray, uint8_t *codes, int w, int h, int16_t *err) {
+    int16_t *cur = err, *next = err + w + 2;
+    memset(err, 0, 2 * (size_t)(w + 2) * sizeof(*err));
+    for (int y = 0; y < h; y++) {
+        memset(next, 0, (size_t)(w + 2) * sizeof(*next));
+        for (int x = 0; x < w; x += 4) {
+            uint8_t byte = 0;
+            for (int k = 0; k < 4; k++) {
+                int i = x + k;
+                int v = gray[(size_t)y * w + i] + cur[i + 1];
+                int level = (v + 42) / 85;
+                if (level < 0) level = 0;
+                if (level > 3) level = 3;
+                int e = v - level * 85;
+                cur[i + 2] += (int16_t)(e * 7 / 16);
+                next[i] += (int16_t)(e * 3 / 16);
+                next[i + 1] += (int16_t)(e * 5 / 16);
+                next[i + 2] += (int16_t)(e / 16);
+                byte = (uint8_t)(byte << 2 | level);
+            }
+            codes[(size_t)y * (w / 4) + x / 4] = byte;
+        }
+        int16_t *t = cur;
+        cur = next;
+        next = t;
+    }
+}
+
+// The Spectra 6 inks: the controller's 4-bit code and exact RGB primaries.
+// Black and white come first and win ties; 2-bit panels use the first four.
 static const struct {
     uint8_t code, r, g, b;
 } s_inks[] = {
@@ -98,17 +131,22 @@ static const struct {
     {6, 0, 255, 0},      // green
 };
 
-// The ink nearest an RGB colour, by lightness and by the red and blue
-// differences from it. Plain RGB distance puts mid grays about as close to
-// yellow, red, blue and green as to black and white, and the error that
-// picking those spreads soon turns a whole gray area into coloured dots.
-static int nearest_ink(int r, int g, int b) {
-    int y = (77 * r + 150 * g + 29 * b) >> 8;
+static const uint8_t s_ink_targets[][3] = {
+    {17, 16, 14}, {250, 250, 250}, {245, 225, 35},
+    {225, 55, 70}, {0, 138, 225}, {45, 160, 60},
+};
+
+// The ink nearest an RGB colour, using the Spectra 6 pigment references.
+// Black and white come first and win ties; gray input is limited to them.
+// A direct RGB distance over all six inks would turn mid grays green,
+// so color dithering handles neutral pixels separately.
+static int nearest_ink(int r, int g, int b, int ink_count) {
     int best = 0, best_d = 0;
-    for (int i = 0; i < (int)(sizeof(s_inks) / sizeof(s_inks[0])); i++) {
-        int iy = (77 * s_inks[i].r + 150 * s_inks[i].g + 29 * s_inks[i].b) >> 8;
-        int dy = y - iy, du = (r - y) - (s_inks[i].r - iy), dv = (b - y) - (s_inks[i].b - iy);
-        int d = dy * dy + du * du + dv * dv;
+    for (int i = 0; i < ink_count; i++) {
+        int dr = r - s_ink_targets[i][0];
+        int dg = g - s_ink_targets[i][1];
+        int db = b - s_ink_targets[i][2];
+        int d = dr * dr + dg * dg + db * db;
         if (i == 0 || d < best_d) {
             best = i;
             best_d = d;
@@ -117,44 +155,112 @@ static int nearest_ink(int r, int g, int b) {
     return best;
 }
 
+static int exact_ink(uint16_t px) {
+    switch (px) {
+        case 0x0000: return 0;
+        case 0xFFFF: return 1;
+        case 0xFFE0: return 2;
+        case 0xF800: return 3;
+        case 0x001F: return 4;
+        case 0x07E0: return 5;
+        default: return -1;
+    }
+}
+
 // Dither w x h native RGB565 pixels to the inks with Floyd-Steinberg, packed
-// 2 to a byte, left pixel in the high nibble (the controller's order). `w` is
-// even. `err` holds 6 * (w + 2) values: red, green and blue per pixel.
-static void dither_color(const uint16_t *rgb, uint8_t *codes, int w, int h, int16_t *err) {
+// 2 or 4 to a byte, leftmost pixel in the top bits (the controller's order).
+// `w` is a multiple of pixels per byte. `err` holds 6 * (w + 2) values.
+static void dither_color(const uint16_t *rgb, uint8_t *codes, int w, int h, int16_t *err, int bits_per_pixel) {
+    int pixels_per_byte = 8 / bits_per_pixel;
+    int ink_count = bits_per_pixel == 2 ? 4 : (int)(sizeof(s_inks) / sizeof(s_inks[0]));
     int16_t *cur = err, *next = err + 3 * (w + 2);
     memset(err, 0, 6 * (size_t)(w + 2) * sizeof(*err));
     for (int y = 0; y < h; y++) {
         const uint16_t *row = rgb + (size_t)y * w;
-        uint8_t *out = codes + (size_t)y * (w / 2);
+        uint8_t *out = codes + (size_t)y * (w / pixels_per_byte);
+        bool rtl = y & 1;
+        int forward = rtl ? -1 : 1;
         memset(next, 0, 3 * (size_t)(w + 2) * sizeof(*next));
-        for (int x = 0; x < w; x++) {
-            int r = (row[x] >> 11) & 0x1F, g = (row[x] >> 5) & 0x3F, b = row[x] & 0x1F;
-            // cur and next are offset by one pixel so that x - 1 stays in range.
-            int c[3] = {r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2};
-            for (int k = 0; k < 3; k++) {
-                c[k] += cur[3 * (x + 1) + k];
-                // Bright or dark runs would otherwise pile up error that
-                // bleeds far into the next area.
-                if (c[k] < -128) c[k] = -128;
-                if (c[k] > 383) c[k] = 383;
+        memset(out, 0, (size_t)w / pixels_per_byte);
+        for (int xi = 0; xi < w; xi++) {
+            int x = rtl ? w - 1 - xi : xi;
+            int ink = exact_ink(row[x]);
+            if (ink < 0 || ink >= ink_count) {
+                int r = (row[x] >> 11) & 0x1F, g = (row[x] >> 5) & 0x3F, b = row[x] & 0x1F;
+                // cur and next are offset by one pixel so that x - 1 stays in range.
+                int c[3] = {r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2};
+                int lo = c[0], hi = c[0];
+                for (int k = 1; k < 3; k++) {
+                    if (c[k] < lo) lo = c[k];
+                    if (c[k] > hi) hi = c[k];
+                }
+                bool neutral = hi - lo <= 12;
+                for (int k = 0; k < 3; k++) {
+                    c[k] += cur[3 * (x + 1) + k];
+                    // Bright or dark runs would otherwise pile up error that
+                    // bleeds far into the next area.
+                    if (c[k] < -255) c[k] = -255;
+                    if (c[k] > 510) c[k] = 510;
+                }
+                ink = neutral ? ((77 * c[0] + 150 * c[1] + 29 * c[2]) >> 8) >= 128
+                              : nearest_ink(c[0], c[1], c[2], ink_count);
+                for (int k = 0; k < 3; k++) {
+                    int target = neutral ? (ink ? 255 : 0) : s_ink_targets[ink][k];
+                    int e = c[k] - target;
+                    cur[3 * (x + 1 + forward) + k] += (int16_t)(e * 7 / 16);
+                    next[3 * (x + 1 - forward) + k] += (int16_t)(e * 3 / 16);
+                    next[3 * (x + 1) + k] += (int16_t)(e * 5 / 16);
+                    next[3 * (x + 1 + forward) + k] += (int16_t)(e / 16);
+                }
             }
-            int ink = nearest_ink(c[0], c[1], c[2]);
-            const int want[3] = {s_inks[ink].r, s_inks[ink].g, s_inks[ink].b};
-            for (int k = 0; k < 3; k++) {
-                int e = c[k] - want[k];
-                cur[3 * (x + 2) + k] += (int16_t)(e * 7 / 16);
-                next[3 * x + k] += (int16_t)(e * 3 / 16);
-                next[3 * (x + 1) + k] += (int16_t)(e * 5 / 16);
-                next[3 * (x + 2) + k] += (int16_t)(e / 16);
-            }
-            if (x & 1) out[x / 2] |= s_inks[ink].code;
-            else out[x / 2] = (uint8_t)(s_inks[ink].code << 4);
+            int shift = 8 - bits_per_pixel * (x % pixels_per_byte + 1);
+            out[x / pixels_per_byte] |= (uint8_t)(s_inks[ink].code << shift);
         }
         int16_t *t = cur;
         cur = next;
         next = t;
     }
 }
+
+// Seeed_GFX2 UC8179 gray mode uses two 1-bit data planes. Dither the
+// 8-bit canvas to four levels, then pack each plane MSB-first.
+static void dither_gray4_planes(const uint8_t *gray, uint8_t *old_plane, uint8_t *new_plane,
+                                int w, int h, int16_t *err) {
+    int16_t *cur = err, *next = err + w + 2;
+    memset(err, 0, 2 * (size_t)(w + 2) * sizeof(*err));
+    for (int y = 0; y < h; y++) {
+        const uint8_t *row = gray + (size_t)y * w;
+        uint8_t *old_row = old_plane + (size_t)y * (w / 8);
+        uint8_t *new_row = new_plane + (size_t)y * (w / 8);
+        memset(next, 0, (size_t)(w + 2) * sizeof(*next));
+        for (int x = 0; x < w; x += 8) {
+            uint8_t old_byte = 0, new_byte = 0;
+            for (int k = 0; k < 8; k++) {
+                int i = x + k;
+                int v = row[i] + cur[i + 1];
+                int level = (v + 42) / 85;
+                if (level < 0) level = 0;
+                if (level > 3) level = 3;
+                int e = v - level * 85;
+                cur[i + 2] += (int16_t)(e * 7 / 16);
+                next[i] += (int16_t)(e * 3 / 16);
+                next[i + 1] += (int16_t)(e * 5 / 16);
+                next[i + 2] += (int16_t)(e / 16);
+                // E1001 hardware test: plane code 00 shows white and 11
+                // shows black. Invert the nominal 0=black..3=white level.
+                int panel_level = 3 - level;
+                old_byte = (uint8_t)(old_byte << 1 | (panel_level & 1));
+                new_byte = (uint8_t)(new_byte << 1 | (panel_level >> 1));
+            }
+            old_row[x / 8] = old_byte;
+            new_row[x / 8] = new_byte;
+        }
+        int16_t *tmp = cur;
+        cur = next;
+        next = tmp;
+    }
+}
+
 
 // ---- Panel state ------------------------------------------------------------
 
@@ -163,7 +269,7 @@ static const epd_panel_t *s_panel;
 #define EPD_W       (s_panel->width)
 #define EPD_H       (s_panel->height)
 #define EPD_COLOR   (s_panel->bits_per_pixel > 1)
-#define EPD_ROW_BYTES (EPD_COLOR ? (EPD_W / 2) : (EPD_W / 8))
+#define EPD_ROW_BYTES (EPD_W * s_panel->bits_per_pixel / 8)
 #define EPD_FRAME_BYTES (EPD_ROW_BYTES * EPD_H)
 
 // A status change waits this long for the next, so that the burst while
@@ -174,6 +280,8 @@ static const epd_panel_t *s_panel;
 static uint8_t *s_canvas;   // what is being drawn (gray or RGB565)
 static size_t s_canvas_bytes;
 static uint8_t *s_frame;    // s_canvas dithered, about to be shown
+static uint8_t *s_gray4_frame;
+static uint8_t *s_gray4_old;
 static uint8_t *s_shown;    // what the panel shows (mono panels only)
 static int16_t *s_err;      // dithering error rows
 static bool s_ready;
@@ -190,12 +298,14 @@ static char s_drawn_title[48];
 
 static SemaphoreHandle_t s_mutex;
 static led_state_t s_state = LED_STATE_BOOT;
+static bool s_bench;          // the bench switch on for the central: "Bench" before the status
+static bool s_drawn_bench;
 static char s_title[48];
 static TaskHandle_t s_task;
 
 static void epd_dither(void) {
     if (EPD_COLOR) {
-        dither_color((const uint16_t *)s_canvas, s_frame, EPD_W, EPD_H, s_err);
+        dither_color((const uint16_t *)s_canvas, s_frame, EPD_W, EPD_H, s_err, s_panel->bits_per_pixel);
     } else {
         dither_frame(s_canvas, s_frame, EPD_W, EPD_H, s_err);
     }
@@ -221,6 +331,12 @@ static const char *status_label(led_state_t state) {
         case LED_STATE_WS_DISCONNECTED:          return "Reconnecting";
         case LED_STATE_UNPAIRED:                 return "Not paired";
         case LED_STATE_ERROR:                    return "Error";
+        case LED_STATE_DEVICE_RELINK_NEEDED:     return "Pair again";
+        case LED_STATE_DEVICE_WAITING_UNLOCK:    return "Unlock your VM in the app";
+        case LED_STATE_DEVICE_REJECTED:          return "VM refused this device";
+        case LED_STATE_DEVICE_AUTH_UNAVAILABLE:  return "Reconnecting";
+        case LED_STATE_VM_PROOF_MISMATCH:
+        case LED_STATE_ATTESTATION_FAILED:       return "VM failed its security check";
     }
     return "";
 }
@@ -293,22 +409,27 @@ static void epd_task(void *arg) {
         char title[sizeof(s_title)];
         xSemaphoreTake(s_mutex, portMAX_DELAY);
         const char *label = status_label(s_state);
+        bool bench = s_bench;
         memcpy(title, s_title, sizeof(title));
         xSemaphoreGive(s_mutex);
 
         xSemaphoreTake(s_panel_lock, portMAX_DELAY);
         xSemaphoreTake(s_lock, portMAX_DELAY);
         bool redraw = !s_image_mode && (!s_status_drawn || label != s_drawn_label
-                                        || strcmp(title, s_drawn_title) != 0);
+                                        || bench != s_drawn_bench || strcmp(title, s_drawn_title) != 0);
         bool full = !s_status_drawn || s_fast_refreshes >= FULL_REFRESH_EVERY;
         if (redraw) {
             memset(s_canvas, 255, s_canvas_bytes);
-            draw_text(title, s_panel->title_y, s_panel->title_max_scale);
+            // The title may sit in the character's blank top rows.
             draw_character();
-            draw_text(label, s_panel->status_y, s_panel->status_scale);
+            draw_text(title, s_panel->title_y, s_panel->title_max_scale);
+            char line[64];
+            snprintf(line, sizeof(line), "%s%s", bench ? "Bench - " : "", label);   // the "Bench" mark
+            draw_text(line, s_panel->status_y, s_panel->status_scale);
             epd_dither();
             s_status_drawn = true;
             s_drawn_label = label;
+            s_drawn_bench = bench;
             memcpy(s_drawn_title, title, sizeof(s_drawn_title));
         }
         xSemaphoreGive(s_lock);
@@ -336,6 +457,12 @@ bool led_status_init(void) {
     s_canvas_bytes = (size_t)EPD_W * EPD_H * pixel_bytes;
     s_canvas = heap_caps_malloc(s_canvas_bytes, MALLOC_CAP_SPIRAM);
     s_frame = heap_caps_malloc(EPD_FRAME_BYTES, MALLOC_CAP_SPIRAM);
+    if (s_panel->update_gray4) {
+        s_gray4_frame = heap_caps_malloc((size_t)EPD_W * EPD_H / 4, MALLOC_CAP_SPIRAM);
+    }
+    if (s_panel->update_gray4_planes) {
+        s_gray4_old = heap_caps_malloc(EPD_FRAME_BYTES, MALLOC_CAP_SPIRAM);
+    }
     size_t err_values;
     if (EPD_COLOR) {
         s_shown = NULL;
@@ -350,6 +477,8 @@ bool led_status_init(void) {
     s_mutex = xSemaphoreCreateMutex();
     bool ok = s_canvas && s_frame && s_err && s_panel_lock && s_lock && s_mutex;
     if (!EPD_COLOR) ok = ok && s_shown;
+    if (s_panel->update_gray4) ok = ok && s_gray4_frame;
+    if (s_panel->update_gray4_planes) ok = ok && s_gray4_old;
     if (!ok) {
         ESP_LOGE(TAG, "e-paper buffer alloc failed");
         return false;
@@ -372,9 +501,21 @@ bool led_status_init(void) {
 
 void led_status_set_state(led_state_t state) {
     if (!s_ready) return;
+#if CONFIG_MUSE_BOOTGUARD_SAFE_LINK_QUIET
+    if (muse_bootguard_mode() == MUSE_BOOT_SAFE) state = LED_STATE_ERROR;   // SAFE shows the error state throughout
+#endif
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     bool changed = s_state != state;
     s_state = state;
+    xSemaphoreGive(s_mutex);
+    if (changed) xTaskNotifyGive(s_task);
+}
+
+void led_status_set_bench(bool on) {
+    if (!s_ready) return;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    bool changed = s_bench != on;
+    s_bench = on;
     xSemaphoreGive(s_mutex);
     if (changed) xTaskNotifyGive(s_task);
 }
@@ -396,7 +537,11 @@ bool led_status_display_info(int *width, int *height) {
 
 int led_status_display_bits(void) {
     if (!s_ready) return 0;
-    return s_panel->bits_per_pixel;
+    return s_panel->update_gray4 ? 2 : s_panel->bits_per_pixel;
+}
+
+bool led_status_display_round(void) {
+    return false;
 }
 
 bool led_status_draw_rect(int x, int y, int w, int h, const uint16_t *pixels) {
@@ -414,11 +559,11 @@ bool led_status_draw_rect(int x, int y, int w, int h, const uint16_t *pixels) {
     for (int r = 0; r < h; r++) {
         uint8_t *line = s_canvas + ((size_t)(y + r) * EPD_W + x) * pixel_bytes;
         if (EPD_COLOR) {
-            memcpy(line, src, w * 2);
-            src += w * 2;
+            uint16_t *dst = (uint16_t *)line;
+            for (int i = 0; i < w; i++, src += 2) dst[i] = rgb565_from_be(src);
         } else {
             for (int i = 0; i < w; i++, src += 2) {
-                line[i] = luma565((uint16_t)(src[0] << 8 | src[1]));
+                line[i] = luma565(rgb565_from_be(src));
             }
         }
     }
@@ -427,23 +572,65 @@ bool led_status_draw_rect(int x, int y, int w, int h, const uint16_t *pixels) {
     return true;
 }
 
-void led_status_draw_done(void) {
-    if (!s_ready) return;
+static bool draw_done(int gray_levels) {
+    if (!s_ready) return false;
+    if ((gray_levels == 4 && !s_panel->update_gray4_planes) ||
+        (gray_levels == 16 && !s_panel->update_gray16)) return false;
+    esp_err_t err = ESP_ERR_INVALID_STATE;
     xSemaphoreTake(s_panel_lock, portMAX_DELAY);
     xSemaphoreTake(s_lock, portMAX_DELAY);
     bool show = s_image_mode && s_image_dirty;
     if (show) {
         s_image_dirty = false;
-        epd_dither();
+        if (gray_levels == 4) {
+            dither_gray4_planes(s_canvas, s_gray4_old, s_frame, EPD_W, EPD_H, s_err);
+        } else if (gray_levels == 0) {
+            if (s_panel->update_gray4)
+                dither_gray4(s_canvas, s_gray4_frame, EPD_W, EPD_H, s_err);
+            else
+                epd_dither();
+        }
     }
     xSemaphoreGive(s_lock);
     if (show) {
-        if (s_panel->update(s_frame, s_shown, true) == ESP_OK && s_shown) {
+        if (gray_levels == 4) {
+            err = s_panel->update_gray4_planes(s_gray4_old, s_frame);
+            // A grayscale image cannot supply the previous mono plane. The
+            // next status repaint takes the full waveform from a white base.
+            memset(s_shown, 255, EPD_FRAME_BYTES);
+            s_fast_refreshes = FULL_REFRESH_EVERY;
+        } else if (gray_levels == 16) {
+            err = s_panel->update_gray16(s_canvas);
+        } else {
+            err = s_panel->update_gray4 ? s_panel->update_gray4(s_gray4_frame)
+                                        : s_panel->update(s_frame, s_shown, true);
+        }
+        if (gray_levels == 0 && err == ESP_OK && s_shown && !s_panel->update_gray4) {
             memcpy(s_shown, s_frame, EPD_FRAME_BYTES);
         }
     }
     xSemaphoreGive(s_panel_lock);
+    return err == ESP_OK;
 }
+
+void led_status_draw_done(void) {
+    draw_done(0);
+}
+
+#if CONFIG_HOMEHUB_LED_BACKEND_RETERMINAL_UC8179 || CONFIG_HOMEHUB_LED_BACKEND_RETERMINAL_IT8951
+void led_status_draw_gray_begin(void) {
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_image_mode = true;
+    s_status_drawn = false;
+    s_image_dirty = false;
+    memset(s_canvas, 255, s_canvas_bytes);
+    xSemaphoreGive(s_lock);
+}
+
+bool led_status_draw_gray_done(int levels) {
+    return (levels == 4 || levels == 16) && draw_done(levels);
+}
+#endif
 
 void led_status_show_animation(void) {
     if (!s_ready) return;

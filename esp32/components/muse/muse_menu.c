@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "muse_theme_lvgl.h"
 #include "muse_menu.h"
 
 #include <stdio.h>
@@ -30,15 +31,22 @@
 #include "muse_board.h"
 #include "muse_chat.h"
 #include "muse_input.h"
+#include "muse_lang.h"
 #include "muse_link.h"
 #include "muse_settings.h"
 #include "muse_state.h"
 #include "muse_text.h"
 #include "muse_voice.h"
+#include "muse_wakeword_glue.h"
 #include "muse_wifi.h"
-#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
-#include "sensors/k10_sensors.h"
-#include "usb/usb_mode.h"
+#if CONFIG_MUSE_VIDEO
+#include "muse_video.h"
+#endif
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+#include "muse_call.h"
+#endif
+#if CONFIG_MUSE_APP_VIEW
+#include "muse_app_view.h"
 #endif
 
 static const char *TAG = "muse_menu";
@@ -68,15 +76,38 @@ static const char *TAG = "muse_menu";
 typedef enum {
     ITEM_VOLUME,
 #if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
-    ITEM_SENSORS,
-    ITEM_USB,
+    ITEM_VOICE_BOOST,
 #endif
     ITEM_SPEAKER,
     ITEM_BRIGHTNESS,
     ITEM_MIC,
+#if CONFIG_MUSE_WAKEWORD_ENABLE
+    ITEM_WAKE,
+#endif
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    ITEM_LIGHT_CARE,
+    ITEM_LIGHT_LUX,
+    ITEM_CALL_GREETING,
+#if CONFIG_MUSE_VOICE_SOFTWARE_AEC
+    ITEM_CALL_AEC,
+#endif
+#endif
     ITEM_SLEEP,
+#if CONFIG_MUSE_SMALL_FULL_REPLY
+    ITEM_TEXT,
+#endif
     ITEM_PHONE,
     ITEM_WIFI,
+#if CONFIG_MUSE_VIDEO
+    ITEM_CAMERA,
+#endif
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+    ITEM_CALL,
+#endif
+#if CONFIG_MUSE_APP_VIEW
+    ITEM_APPS_ON,
+    ITEM_APPS,
+#endif
     ITEM_INFO,
     ITEM_BATTERY,
     ITEM_RESET,
@@ -89,15 +120,38 @@ typedef enum {
 static const char *const ITEM_NAMES[ITEM_COUNT] = {
     [ITEM_VOLUME] = "Volume",
 #if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
-    [ITEM_SENSORS] = "Sensors",
-    [ITEM_USB] = "USB mode",
+    [ITEM_VOICE_BOOST] = "Voice boost",
 #endif
     [ITEM_SPEAKER] = "Speaker",
     [ITEM_BRIGHTNESS] = "Brightness",
     [ITEM_MIC] = "Mic gain",
+#if CONFIG_MUSE_WAKEWORD_ENABLE
+    [ITEM_WAKE] = "Wake word",
+#endif
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    [ITEM_LIGHT_CARE] = "Light care",
+    [ITEM_LIGHT_LUX] = "Low light lux",
+    [ITEM_CALL_GREETING] = "Call greeting",
+#if CONFIG_MUSE_VOICE_SOFTWARE_AEC
+    [ITEM_CALL_AEC] = "Echo cancel",
+#endif
+#endif
     [ITEM_SLEEP] = "Auto-sleep",
+#if CONFIG_MUSE_SMALL_FULL_REPLY
+    [ITEM_TEXT] = "Text size",
+#endif
     [ITEM_PHONE] = "Phone setup",
     [ITEM_WIFI] = "Wi-Fi",
+#if CONFIG_MUSE_VIDEO
+    [ITEM_CAMERA] = "Phone camera",
+#endif
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+    [ITEM_CALL] = "Live call",
+#endif
+#if CONFIG_MUSE_APP_VIEW
+    [ITEM_APPS_ON] = "Run apps",
+    [ITEM_APPS] = "Apps",
+#endif
     [ITEM_INFO] = "Status",
     [ITEM_BATTERY] = "Battery",
     [ITEM_RESET] = "Reset pairing",
@@ -110,15 +164,38 @@ static const char *const ITEM_NAMES[ITEM_COUNT] = {
 static const char *const ITEM_ACTIONS[ITEM_COUNT] = {
     [ITEM_VOLUME] = "Change",
 #if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
-    [ITEM_SENSORS] = "Open",
-    [ITEM_USB] = "Enter",
+    [ITEM_VOICE_BOOST] = "Change",
 #endif
     [ITEM_SPEAKER] = "Toggle",
     [ITEM_BRIGHTNESS] = "Change",
     [ITEM_MIC] = "Change",
+#if CONFIG_MUSE_WAKEWORD_ENABLE
+    [ITEM_WAKE] = "Toggle",
+#endif
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    [ITEM_LIGHT_CARE] = "Toggle",
+    [ITEM_LIGHT_LUX] = "Change",
+    [ITEM_CALL_GREETING] = "Toggle",
+#if CONFIG_MUSE_VOICE_SOFTWARE_AEC
+    [ITEM_CALL_AEC] = "Toggle",
+#endif
+#endif
     [ITEM_SLEEP] = "Change",
+#if CONFIG_MUSE_SMALL_FULL_REPLY
+    [ITEM_TEXT] = "Change",
+#endif
     [ITEM_PHONE] = "Toggle",
     [ITEM_WIFI] = "Toggle",
+#if CONFIG_MUSE_VIDEO
+    [ITEM_CAMERA] = "Open",
+#endif
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+    [ITEM_CALL] = "Select",   /* starts a call, or ends the one that's on */
+#endif
+#if CONFIG_MUSE_APP_VIEW
+    [ITEM_APPS_ON] = "Toggle",
+    [ITEM_APPS] = "Open",
+#endif
     [ITEM_INFO] = "Open",
     [ITEM_BATTERY] = "Open",
     [ITEM_RESET] = "Select",
@@ -133,6 +210,9 @@ static const int BRIGHT_STEPS[] = { 10, 25, 50, 75, 100 };
 static const int GAIN_STEPS[] = { 0, 6, 12, 18, 24, 30, 36 };
 static const int SLEEP_STEPS[] = { 0, 30, 60, 120, 300, 600 };
 static const char *const SLEEP_NAMES[] = { "Never", "30 s", "1 min", "2 min", "5 min", "10 min" };
+#if CONFIG_MUSE_SMALL_FULL_REPLY
+static const char *const TEXT_NAMES[MUSE_TEXT_SIZES] = { "Extra small", "Small", "Medium", "Large", "Extra large" };
+#endif
 #define COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
 typedef enum {
@@ -140,10 +220,6 @@ typedef enum {
     VIEW_LIST,
     VIEW_STATUS,
     VIEW_BATTERY,
-#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
-    VIEW_SENSORS,
-    VIEW_USB,
-#endif
     VIEW_POWER,
     VIEW_RESET,
 } view_t;
@@ -166,23 +242,36 @@ static lv_obj_t *s_list;
 static lv_obj_t *s_rows[ITEM_COUNT];
 static lv_obj_t *s_values[ITEM_COUNT];
 static lv_obj_t *s_page;        /* status and power-off confirmation text */
-static const lv_font_t *s_page_font;
+static lv_obj_t *s_page_box;    /* s_page's window, which scrolls a page that runs past it */
 static lv_obj_t *s_hint_down;
 static lv_obj_t *s_hint_select;
 static const char *s_down_text;
+static const lv_font_t *s_fine;   /* the title's and pages' unscii */
 
 static lv_obj_t *label(lv_obj_t *parent, const lv_font_t *font, uint32_t color, const char *text)
 {
+    text = muse_lang_menu(text);
     lv_obj_t *l = lv_label_create(parent);
-    lv_obj_set_style_text_font(l, font, 0);
-    lv_obj_set_style_text_color(l, lv_color_hex(color), 0);
+    lv_obj_set_style_text_font(l, font == s_fine ? muse_lang_label_font(text, font) : font, 0);
+    muse_theme_set_style_text_color(l, lv_color_hex(color), 0);
     lv_label_set_text(l, text);
     return l;
 }
 
+/* In the screen's language; the title and pages take the caption font for
+ * accented letters, which their unscii lacks. */
 static void set_text(lv_obj_t *l, const char *text)
 {
+    text = muse_lang_menu(text);
     if (strcmp(lv_label_get_text(l), text) != 0) {
+        if (l == s_title || l == s_page) {
+            const lv_font_t *font = muse_lang_label_font(text, s_fine);
+            lv_obj_set_style_text_font(l, font, 0);
+            if (l == s_title) {
+                /* unscii's spaced capitals; the caption font's wider letters close up to fit */
+                lv_obj_set_style_text_letter_space(l, font == s_fine ? 1 : 0, 0);
+            }
+        }
         lv_label_set_text(l, text);
     }
 }
@@ -190,8 +279,38 @@ static void set_text(lv_obj_t *l, const char *text)
 static void select_hint(const char *action)
 {
     char text[40];
-    snprintf(text, sizeof(text), "%s%s", muse_board->keyboard ? "Enter " : "", action);
+    snprintf(text, sizeof(text), "%s%s", muse_board->keyboard ? "Enter " : "", muse_lang_menu(action));
     set_text(s_hint_select, text);
+}
+
+/* A page longer than its window (a compact screen's, in the caption font)
+ * moves by a window less a line; false once it's at that end. */
+static bool page_scroll(int direction)
+{
+    lv_obj_update_layout(s_page_box);
+    int y = lv_obj_get_scroll_y(s_page_box);
+    int room = direction > 0 ? lv_obj_get_scroll_bottom(s_page_box) : y;
+    if (room <= 0) {
+        return false;
+    }
+    int line = lv_font_get_line_height(lv_obj_get_style_text_font(s_page, 0)) +
+               lv_obj_get_style_text_line_space(s_page, 0);
+    int step = lv_obj_get_content_height(s_page_box) - line;
+    step = step < line ? line : (step > room ? room : step);
+    lv_obj_scroll_to_y(s_page_box, y + direction * step, LV_ANIM_OFF);
+    return true;
+}
+
+/* Down's hint on a page: Down while there's more of it, else what Down does
+ * at its end. A keyboard's arrows scroll and its Esc hint stays. */
+static void page_hint(void)
+{
+    if (muse_board->keyboard) {
+        return;
+    }
+    lv_obj_update_layout(s_page_box);
+    bool page = s_view == VIEW_STATUS || s_view == VIEW_BATTERY;
+    set_text(s_hint_down, lv_obj_get_scroll_bottom(s_page_box) > 0 ? s_down_text : (page ? "Back" : "Cancel"));
 }
 
 static int value_step(const int *steps, int n, int cur, int direction)
@@ -221,14 +340,16 @@ static void value_text(int item, char *buf, size_t n)
     muse_power_t p;
 
     switch (item) {
-#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
-    case ITEM_USB:
-        strlcpy(buf, muse_usb_mode_name(), n);
-        break;
-#endif
     case ITEM_VOLUME:
         snprintf(buf, n, "%d%%", muse_settings_volume());
         break;
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+    case ITEM_VOICE_BOOST: {
+        static const char *const labels[MUSE_REPLY_GAIN_COUNT] = {"Original", "+10 dB", "+18 dB", "+24 dB"};
+        strlcpy(buf, labels[muse_settings_reply_gain()], n);
+        break;
+    }
+#endif
     case ITEM_SPEAKER:
         strlcpy(buf, muse_settings_speaker_on() ? "On" : "Off", n);
         break;
@@ -238,9 +359,35 @@ static void value_text(int item, char *buf, size_t n)
     case ITEM_MIC:
         snprintf(buf, n, "%d dB", muse_settings_mic_gain());
         break;
+#if CONFIG_MUSE_WAKEWORD_ENABLE
+    case ITEM_WAKE:
+        strlcpy(buf, muse_wakeword_enabled() ? "On" : "Off", n);
+        break;
+#endif
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    case ITEM_LIGHT_CARE:
+        strlcpy(buf, muse_settings_light_care() ? "On" : "Off", n);
+        break;
+    case ITEM_LIGHT_LUX:
+        snprintf(buf, n, "%u lux", muse_settings_light_lux());
+        break;
+    case ITEM_CALL_GREETING:
+        strlcpy(buf, muse_settings_call_greeting() ? "On" : "Off", n);
+        break;
+#if CONFIG_MUSE_VOICE_SOFTWARE_AEC
+    case ITEM_CALL_AEC:
+        strlcpy(buf, muse_settings_call_aec() ? "On" : "Off", n);
+        break;
+#endif
+#endif
     case ITEM_SLEEP:
         strlcpy(buf, sleep_name(muse_settings_sleep_s()), n);
         break;
+#if CONFIG_MUSE_SMALL_FULL_REPLY
+    case ITEM_TEXT:
+        strlcpy(buf, TEXT_NAMES[muse_settings_text_size()], n);
+        break;
+#endif
     case ITEM_PHONE:
         strlcpy(buf, muse_settings_ble_on() ? "On" : "Off", n);
         break;
@@ -248,6 +395,28 @@ static void value_text(int item, char *buf, size_t n)
         muse_wifi_status(&w);
         strlcpy(buf, WIFI_VALUES[w.state], n);
         break;
+#if CONFIG_MUSE_VIDEO
+    case ITEM_CAMERA:
+        strlcpy(buf, muse_video_has_client() ? "Ready" : "No phone", n);
+        break;
+#endif
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+    case ITEM_CALL: {
+        int secs;
+        muse_call_phase_t call = muse_call_phase(&secs);
+        if (call == MUSE_CALL_LIVE) {
+            snprintf(buf, n, "End %d:%02d", secs / 60, secs % 60);
+        } else {
+            strlcpy(buf, call != MUSE_CALL_NONE ? "End" : muse_call_available() ? "Start" : "No phone", n);
+        }
+        break;
+    }
+#endif
+#if CONFIG_MUSE_APP_VIEW
+    case ITEM_APPS_ON:
+        strlcpy(buf, muse_settings_apps_on() ? "On" : "Off", n);
+        break;
+#endif
     case ITEM_BATTERY:
         p = muse_state_power();
         if (p.usb || p.battery_pct < 0) {
@@ -276,13 +445,14 @@ static void status_text(char *buf, size_t n)
     if (p.battery_pct >= 0) {
         snprintf(batt, sizeof(batt), "%d%%%s", p.battery_pct, p.charging ? " +" : "");
     }
-    const char *phone = b.state == MUSE_BLE_OFF ? "Off" : (b.state == MUSE_BLE_CONNECTED ? "Connected" : b.name);
-    snprintf(buf, n, "Wi-Fi %s\nIP    %s\nLink  %s\nMuse  %s\nPhone %s\nPower %s\nVer   %s",
-             w.state == MUSE_WIFI_CONNECTED ? w.ssid : (w.state == MUSE_WIFI_OFF ? "off" : "offline"),
-             w.state == MUSE_WIFI_CONNECTED ? w.ip : "-", muse_link_state_name(muse_link_state()),
-             muse_hatch_state_name(h.state), phone, batt,
+    const char *phone = b.state == MUSE_BLE_OFF ? muse_lang_menu("Off")
+                      : (b.state == MUSE_BLE_CONNECTED ? muse_lang_menu("Connected") : b.name);
+    snprintf(buf, n, muse_lang_menu("Wi-Fi %s\nIP    %s\nLink  %s\nMuse  %s\nPhone %s\nPower %s\nVer   %s"),
+             w.state == MUSE_WIFI_CONNECTED ? w.ssid : muse_lang_menu(w.state == MUSE_WIFI_OFF ? "off" : "offline"),
+             w.state == MUSE_WIFI_CONNECTED ? w.ip : "-", muse_lang_menu(muse_link_state_name(muse_link_state())),
+             muse_lang_menu(muse_hatch_state_name(h.state)), phone, batt,
              esp_app_get_description()->version);
-    muse_text_to_ascii(buf, n);   /* network and phone names can have curly quotes */
+    muse_text_to_label(buf, n);   /* network and phone names can have curly quotes */
 }
 
 static void pm_text(char out[24], int pm)
@@ -321,13 +491,36 @@ static void battery_text(char *buf, size_t n)
     pm_text(off, b.screen_off_pm);
     pm_text(slept, b.slept_pm);
     pm_text(busy, b.busy_pm);
-    snprintf(buf, n, "%s %s\nBatt  %d>%d%%\nRate  %s\nFull  %s\nOff   %s\nSleep %s\nWakes %s\nBusy  %s",
-             b.running ? "On batt" : "Last run", t, b.pct_start, b.pct_now, rate, full, off, slept, wakes, busy);
+    snprintf(buf, n, muse_lang_menu("%s %s\nBatt  %d>%d%%\nRate  %s\nFull  %s\nOff   %s\nSleep %s\nWakes %s\nBusy  %s"),
+             muse_lang_menu(b.running ? "On batt" : "Last run"), t, b.pct_start, b.pct_now, rate, full, off, slept,
+             wakes, busy);
+}
+
+/* A row the board offers: the call's only where a call works (muse_call_supported, as Settings and the home). */
+static bool item_shown(int i)
+{
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+    if (i == ITEM_CALL) {
+        return muse_call_supported();
+    }
+#endif
+    (void)i;
+    return true;
+}
+
+/* Its place in the list as shown (a hidden row takes none). */
+static int item_vis(int i)
+{
+    int v = 0;
+    for (int k = 0; k < i; k++) {
+        v += item_shown(k);
+    }
+    return v;
 }
 
 static void refresh(void)
 {
-    char buf[160];
+    char buf[256];   /* a page whose labels and names are UTF-8 (status_text) */
     if (s_view == VIEW_LIST) {
         for (int i = 0; i < ITEM_COUNT; i++) {
             value_text(i, buf, sizeof(buf));
@@ -338,10 +531,11 @@ static void refresh(void)
                 lv_obj_set_style_bg_opa(s_rows[i], i == s_sel ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
             }
             /* Scroll by whole rows so none is ever cut in half. */
-            if (s_sel < s_first) {
-                s_first = s_sel;
-            } else if (s_sel >= s_first + s_visible_rows) {
-                s_first = s_sel - s_visible_rows + 1;
+            int v = item_vis(s_sel);
+            if (v < s_first) {
+                s_first = v;
+            } else if (v >= s_first + s_visible_rows) {
+                s_first = v - s_visible_rows + 1;
             }
             lv_obj_scroll_to_y(s_list, s_first * s_row_h, LV_ANIM_OFF);
             select_hint(ITEM_ACTIONS[s_sel]);
@@ -350,21 +544,14 @@ static void refresh(void)
     } else if (s_view == VIEW_STATUS) {
         status_text(buf, sizeof(buf));
         set_text(s_page, buf);
-#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
-    } else if (s_view == VIEW_SENSORS) {
-        k10_sensors_text(buf, sizeof(buf));
-        set_text(s_page, buf);
-    } else if (s_view == VIEW_USB) {
-        snprintf(buf, sizeof(buf), "USB mode: %s\n\nOpen the USB config\npage on your computer.\n\nRestart K10 to exit.",
-                 muse_usb_mode_name());
-        set_text(s_page, buf);
-#endif
+        page_hint();
     } else if (s_view == VIEW_BATTERY) {
         int64_t now = esp_timer_get_time();
         if (!s_batt_shown_us || now - s_batt_shown_us >= 1000000) {
             s_batt_shown_us = now;
             battery_text(buf, sizeof(buf));
             set_text(s_page, buf);
+            page_hint();
         }
     }
 }
@@ -375,48 +562,37 @@ static void show(view_t view)
     s_shown_sel = -1;
     s_batt_shown_us = 0;
     lv_obj_set_flag(s_list, LV_OBJ_FLAG_HIDDEN, view != VIEW_LIST);
-    lv_obj_set_flag(s_page, LV_OBJ_FLAG_HIDDEN, view == VIEW_LIST);
-#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
-    lv_obj_set_style_text_line_space(s_page, view == VIEW_SENSORS || view == VIEW_USB ? 2 : 8, 0);
-    lv_obj_set_style_text_font(s_page, view == VIEW_USB ? &lv_font_montserrat_14 : s_page_font, 0);
-#endif
+    lv_obj_set_flag(s_page_box, LV_OBJ_FLAG_HIDDEN, view == VIEW_LIST);
+    lv_obj_scroll_to_y(s_page_box, 0, LV_ANIM_OFF);
     bool danger = view == VIEW_POWER || view == VIEW_RESET;
-    lv_obj_set_style_text_color(s_hint_select, lv_color_hex(danger ? COLOR_DANGER : COLOR_TEXT), 0);
+    muse_theme_set_style_text_color(s_hint_select, lv_color_hex(danger ? COLOR_DANGER : COLOR_TEXT), 0);
 
     switch (view) {
-#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
-    case VIEW_SENSORS:
-        set_text(s_title, "SENSORS");
-        set_text(s_hint_down, "Back");
-        select_hint("Back");
-        break;
-    case VIEW_USB:
-        set_text(s_title, "USB MODE");
-        set_text(s_hint_down, "");
-        set_text(s_hint_select, "");
-        break;
-#endif
     case VIEW_STATUS:
     case VIEW_BATTERY:
-        set_text(s_title, view == VIEW_STATUS ? "STATUS" : "BATTERY");
+        set_text(s_title, view == VIEW_STATUS ? "Status" : "Battery");
         set_text(s_hint_down, muse_board->keyboard ? "Esc Back" : "Back");
         select_hint("Back");
         break;
     case VIEW_POWER: {
         char text[96];
-        snprintf(text, sizeof(text), "Turn Muse off?\n\nPress the %s button to turn it back on.",
-                 muse_board->keyboard ? "GO" : muse_board->aux_button);
-        set_text(s_title, "POWER OFF");
+        snprintf(text, sizeof(text), muse_lang_menu("Turn Muse off?\n\nPress the %s button to turn it back on."),
+                 muse_board->keyboard      ? "GO"
+                 : muse_board->wake_button ? muse_board->wake_button
+                                           : muse_board->aux_button);
+        set_text(s_title, "Power off");
         set_text(s_page, text);
         set_text(s_hint_down, muse_board->keyboard ? "Esc Cancel" : "Cancel");
         select_hint("Power off");
+        page_hint();
         break;
     }
     case VIEW_RESET:
-        set_text(s_title, "RESET PAIRING");
+        set_text(s_title, "Reset pairing");
         set_text(s_page, "Forget Wi-Fi and the Muse app pairing, then restart?");
         set_text(s_hint_down, muse_board->keyboard ? "Esc Cancel" : "Cancel");
         select_hint("Reset");
+        page_hint();
         break;
     default:
         set_text(s_title, muse_board->keyboard ? "MENU  ^v Move  <> Change" : "MENU");
@@ -430,6 +606,9 @@ static void open_menu(void)
 {
     ESP_LOGI(TAG, "open");
     s_sel = s_first = 0;
+    while (!item_shown(s_sel)) {
+        s_sel++;
+    }
     lv_obj_move_foreground(s_root);
     lv_obj_remove_flag(s_root, LV_OBJ_FLAG_HIDDEN);
     show(VIEW_LIST);
@@ -440,19 +619,16 @@ static void activate(int item, int direction)
 {
     ESP_LOGI(TAG, "select %s", ITEM_NAMES[item]);
     switch (item) {
-#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
-    case ITEM_SENSORS:
-        show(VIEW_SENSORS);
-        return;
-    case ITEM_USB:
-        muse_usb_mode_request();
-        show(VIEW_USB);
-        return;
-#endif
     case ITEM_VOLUME:
         muse_settings_set_volume(value_step(VOLUME_STEPS, COUNT(VOLUME_STEPS), muse_settings_volume(), direction));
         muse_voice_request_chirp();
         break;
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+    case ITEM_VOICE_BOOST:
+        muse_settings_set_reply_gain((muse_settings_reply_gain() + MUSE_REPLY_GAIN_COUNT + direction) %
+                                     MUSE_REPLY_GAIN_COUNT);
+        break;
+#endif
     case ITEM_SPEAKER:
         muse_settings_set_speaker_on(!muse_settings_speaker_on());
         break;
@@ -462,15 +638,73 @@ static void activate(int item, int direction)
     case ITEM_MIC:
         muse_settings_set_mic_gain(value_step(GAIN_STEPS, COUNT(GAIN_STEPS), muse_settings_mic_gain(), direction));
         break;
+#if CONFIG_MUSE_WAKEWORD_ENABLE
+    case ITEM_WAKE:
+        muse_wakeword_set_enabled(!muse_wakeword_enabled());
+        break;
+#endif
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    case ITEM_LIGHT_CARE:
+        muse_settings_set_light_care(!muse_settings_light_care());
+        break;
+    case ITEM_LIGHT_LUX: {
+        int lux = (int)muse_settings_light_lux() + (direction < 0 ? -10 : 10);
+        if (lux > 2000) lux = 10;
+        if (lux < 10) lux = 2000;
+        muse_settings_set_light_lux((unsigned)lux);
+        break;
+    }
+    case ITEM_CALL_GREETING:
+        muse_settings_set_call_greeting(!muse_settings_call_greeting());
+        break;
+#if CONFIG_MUSE_VOICE_SOFTWARE_AEC
+    case ITEM_CALL_AEC:
+        muse_settings_set_call_aec(!muse_settings_call_aec());
+        break;
+#endif
+#endif
     case ITEM_SLEEP:
         muse_settings_set_sleep_s(value_step(SLEEP_STEPS, COUNT(SLEEP_STEPS), muse_settings_sleep_s(), direction));
         break;
+#if CONFIG_MUSE_SMALL_FULL_REPLY
+    case ITEM_TEXT:
+        muse_settings_set_text_size((muse_settings_text_size() + (direction < 0 ? COUNT(TEXT_NAMES) - 1 : 1)) % COUNT(TEXT_NAMES));
+        break;
+#endif
     case ITEM_PHONE:
-        muse_settings_set_ble_on(!muse_settings_ble_on());
+        muse_ble_phone_setup(!muse_settings_ble_on());
         break;
     case ITEM_WIFI:
         muse_settings_set_wifi_on(!muse_settings_wifi_on());
         break;
+#if CONFIG_MUSE_VIDEO
+    case ITEM_CAMERA:
+        muse_menu_close();
+        muse_video_open();
+        return;
+#endif
+#if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+    case ITEM_CALL:
+        muse_menu_close();   /* the face shows the call */
+        if (muse_call_active()) {
+            muse_call_end_from("menu");
+        } else {
+            muse_call_start_from("menu");
+        }
+        return;
+#endif
+#if CONFIG_MUSE_APP_VIEW
+    case ITEM_APPS_ON:   /* restarts the gadget */
+        muse_settings_set_apps_on(!muse_settings_apps_on());
+        break;
+    case ITEM_APPS:   /* the apps' launcher (muse_app_view.h) */
+        if (!muse_settings_apps_on()) {
+            break;
+        }
+        muse_menu_close();
+        muse_app_view_home();
+        return;
+#endif
     case ITEM_INFO:
         show(VIEW_STATUS);
         return;
@@ -508,7 +742,9 @@ static void handle(muse_menu_key_t key)
         if (key == MUSE_MENU_BACK) {
             muse_menu_close();
         } else if (key == MUSE_MENU_DOWN || key == MUSE_MENU_UP) {
-            s_sel = (s_sel + (key == MUSE_MENU_UP ? ITEM_COUNT - 1 : 1)) % ITEM_COUNT;
+            do {
+                s_sel = (s_sel + (key == MUSE_MENU_UP ? ITEM_COUNT - 1 : 1)) % ITEM_COUNT;
+            } while (!item_shown(s_sel));
             refresh();
         } else if (key == MUSE_MENU_SELECT) {
             activate(s_sel, 1);
@@ -518,28 +754,27 @@ static void handle(muse_menu_key_t key)
         break;
     case VIEW_STATUS:
     case VIEW_BATTERY:
-#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
-    case VIEW_SENSORS:
-#endif
-        if (key == MUSE_MENU_BACK || key == MUSE_MENU_LEFT || key == MUSE_MENU_SELECT ||
-            key == MUSE_MENU_DOWN || key == MUSE_MENU_UP) show(VIEW_LIST);
+        /* Up and Down scroll a page that runs past the screen, then go back. */
+        if ((key == MUSE_MENU_DOWN || key == MUSE_MENU_UP) && page_scroll(key == MUSE_MENU_DOWN ? 1 : -1)) {
+            page_hint();
+        } else if (key == MUSE_MENU_BACK || key == MUSE_MENU_LEFT || key == MUSE_MENU_SELECT ||
+                   key == MUSE_MENU_DOWN || key == MUSE_MENU_UP) {
+            show(VIEW_LIST);
+        }
         break;
-#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
-    case VIEW_USB:
-        // Configuration keeps the screen locked until a real restart.
-        break;
-#endif
     case VIEW_POWER:
     case VIEW_RESET:
-        if (key == MUSE_MENU_BACK || key == MUSE_MENU_LEFT ||
-            key == MUSE_MENU_DOWN || key == MUSE_MENU_UP) {
+        if ((key == MUSE_MENU_DOWN || key == MUSE_MENU_UP) && page_scroll(key == MUSE_MENU_DOWN ? 1 : -1)) {
+            page_hint();   /* the rest of the question; an arrow still never confirms */
+        } else if (key == MUSE_MENU_BACK || key == MUSE_MENU_LEFT ||
+                   key == MUSE_MENU_DOWN || key == MUSE_MENU_UP) {
             show(VIEW_LIST);
         } else if (key == MUSE_MENU_SELECT) {
             bool power = s_view == VIEW_POWER;
             muse_menu_close();
             if (power) muse_input_request_power_off();
             else {
-                muse_state_set_caption("RESETTING...");
+                muse_state_set_caption("Resetting...");
                 muse_link_reset_setup();
             }
         }
@@ -560,31 +795,42 @@ bool muse_menu_is_open(void)
     return s_open;
 }
 
-/* On the bottom bar, on the side of the button's face icon. */
-static void align_on_bar(lv_obj_t *l, lv_align_t icon, int pad)
+/* Where on the bottom bar a button's hint goes, from its face icon: -1 left,
+ * 0 middle, 1 right. An icon centred on an edge goes by the side it's moved to. */
+static int bar_slot(const muse_button_hint_t *icon)
 {
-    switch (icon) {
+    switch (icon->align) {
     case LV_ALIGN_BOTTOM_LEFT:
     case LV_ALIGN_LEFT_MID:
-        lv_obj_align(l, LV_ALIGN_BOTTOM_LEFT, 2 * pad, -pad);
-        break;
+        return -1;
     case LV_ALIGN_BOTTOM_MID:
-        lv_obj_align(l, LV_ALIGN_BOTTOM_MID, 0, -pad);
-        break;
+    case LV_ALIGN_TOP_MID:
+        return (icon->x > 0) - (icon->x < 0);
     default:
+        return 1;
+    }
+}
+
+static void align_on_bar(lv_obj_t *l, int slot, int pad)
+{
+    if (slot < 0) {
+        lv_obj_align(l, LV_ALIGN_BOTTOM_LEFT, 2 * pad, -pad);
+    } else if (slot == 0) {
+        lv_obj_align(l, LV_ALIGN_BOTTOM_MID, 0, -pad);
+    } else {
         lv_obj_align(l, LV_ALIGN_BOTTOM_RIGHT, -2 * pad, -pad);
-        break;
     }
 }
 
 void muse_menu_build(lv_obj_t *parent, int w, int h)
 {
     bool small = h < 200 || w < 200;
-    const lv_font_t *font = small ? FONT_COMPACT : &lv_font_montserrat_20;
+    const lv_font_t *font = muse_lang_montserrat(small ? FONT_COMPACT : &lv_font_montserrat_20);
     const lv_font_t *fine = small ? &lv_font_unscii_8 : &lv_font_unscii_16;
-    s_page_font = fine;
+    s_fine = fine;
     int pad = small ? 2 : 8;
-    int title_h = small ? 13 : 40;
+    /* The title's font is the caption font for accented letters (set_text). */
+    int title_h = small ? lv_font_get_line_height(muse_lang_label_font(muse_lang_menu("MENU"), fine)) + 5 : 40;
     int hint_h = small ? 17 : 44;
     s_row_h = small ? 16 : 36;
     s_visible_rows = (h - title_h - hint_h) / s_row_h;
@@ -600,13 +846,13 @@ void muse_menu_build(lv_obj_t *parent, int w, int h)
     s_root = lv_obj_create(parent);
     lv_obj_remove_style_all(s_root);
     lv_obj_set_size(s_root, w, h);
-    lv_obj_set_style_bg_color(s_root, lv_color_black(), 0);
+    muse_theme_set_style_bg_color(s_root, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(s_root, LV_OPA_COVER, 0);
     lv_obj_remove_flag(s_root, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(s_root, LV_OBJ_FLAG_HIDDEN);
 
     s_title = label(s_root, fine, COLOR_DIM, "MENU");
-    lv_obj_set_style_text_letter_space(s_title, 1, 0);
+    lv_obj_set_style_text_letter_space(s_title, lv_obj_get_style_text_font(s_title, 0) == fine ? 1 : 0, 0);
     lv_obj_align(s_title, LV_ALIGN_TOP_MID, 0, small ? 3 : 12);
 
     s_list = lv_obj_create(s_root);
@@ -623,29 +869,39 @@ void muse_menu_build(lv_obj_t *parent, int w, int h)
         lv_obj_set_size(r, lv_pct(100), s_row_h);
         lv_obj_set_style_pad_hor(r, small ? 3 : 10, 0);
         lv_obj_set_style_radius(r, small ? 3 : 8, 0);
-        lv_obj_set_style_bg_color(r, lv_color_hex(COLOR_SELECTED), 0);
+        muse_theme_set_style_bg_color(r, lv_color_hex(COLOR_SELECTED), 0);
         lv_obj_remove_flag(r, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
         uint32_t color = i == ITEM_POWER ? COLOR_DANGER : COLOR_TEXT;
         lv_obj_align(label(r, font, color, ITEM_NAMES[i]), LV_ALIGN_LEFT_MID, 0, 0);
         s_values[i] = label(r, font, COLOR_ACCENT, "");
         lv_obj_align(s_values[i], LV_ALIGN_RIGHT_MID, 0, 0);
         s_rows[i] = r;
+        if (!item_shown(i)) {
+            lv_obj_add_flag(r, LV_OBJ_FLAG_HIDDEN);   /* (a board without a call: no row) */
+        }
     }
 
-    s_page = label(s_root, fine, COLOR_TEXT, "");
-    lv_obj_set_width(s_page, w - 4 * pad - strip);
+    /* Down to the hints' rule: a longer page scrolls (page_scroll). */
+    s_page_box = lv_obj_create(s_root);
+    lv_obj_remove_style_all(s_page_box);
+    lv_obj_set_size(s_page_box, w - 4 * pad - strip, h - hint_h - 1 - (title_h + pad));
+    lv_obj_set_pos(s_page_box, 2 * pad, title_h + pad);
+    lv_obj_set_scrollbar_mode(s_page_box, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_remove_flag(s_page_box, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(s_page_box, LV_OBJ_FLAG_HIDDEN);
+    s_page = label(s_page_box, fine, COLOR_TEXT, "");
+    lv_obj_set_width(s_page, lv_pct(100));
     lv_obj_set_style_text_line_space(s_page, small ? 3 : 8, 0);
     lv_label_set_long_mode(s_page, LV_LABEL_LONG_MODE_WRAP);
-    lv_obj_set_pos(s_page, 2 * pad, title_h + pad);
-    lv_obj_add_flag(s_page, LV_OBJ_FLAG_HIDDEN);
 
     /* Hints sit next to their buttons, where the face shows their icons. */
     lv_obj_t *rule = lv_obj_create(s_root);
     lv_obj_remove_style_all(rule);
     lv_obj_set_size(rule, w, 1);
-    lv_obj_set_style_bg_color(rule, lv_color_hex(COLOR_RULE), 0);
+    muse_theme_set_style_bg_color(rule, lv_color_hex(COLOR_RULE), 0);
     lv_obj_set_style_bg_opa(rule, LV_OPA_COVER, 0);
     lv_obj_align(rule, LV_ALIGN_BOTTOM_MID, 0, -hint_h);
+    int select = bar_slot(talk);
     s_hint_down = label(s_root, font, COLOR_TEXT, "");
     if (aux_side) {
         /* Reads downwards, the arrow pointing down; centred on the icon's
@@ -657,10 +913,16 @@ void muse_menu_build(lv_obj_t *parent, int w, int h)
         lv_obj_align(s_hint_down, LV_ALIGN_CENTER, (w - strip) / 2, aux->y);
     } else {
         s_down_text = muse_board->keyboard ? "Esc Back" : LV_SYMBOL_DOWN " Down";
-        align_on_bar(s_hint_down, aux->align == LV_ALIGN_RIGHT_MID ? LV_ALIGN_BOTTOM_LEFT : aux->align, pad);
+        int down = aux->align == LV_ALIGN_RIGHT_MID ? -1 : bar_slot(aux);
+        /* Two buttons on one side (the ATK-DNESP32S3-BOX's K1 and K0, both
+         * top right) put Down one place left of Select. */
+        if (down == select) {
+            down = select > -1 ? select - 1 : 0;
+        }
+        align_on_bar(s_hint_down, down, pad);
     }
     s_hint_select = label(s_root, font, COLOR_TEXT, "");
-    align_on_bar(s_hint_select, talk->align, pad);
+    align_on_bar(s_hint_select, select, pad);
 }
 
 bool muse_menu_tick(float now)
@@ -676,11 +938,7 @@ bool muse_menu_tick(float now)
     if (s_view == VIEW_CLOSED) {
         return false;
     }
-    bool keep_open = false;
-#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
-    keep_open = s_view == VIEW_USB;
-#endif
-    if (!keep_open && now - s_last_key > IDLE_CLOSE_S) {
+    if (now - s_last_key > IDLE_CLOSE_S) {
         muse_menu_close();
         return false;
     }
@@ -693,9 +951,6 @@ bool muse_menu_tick(float now)
 
 void muse_menu_close(void)
 {
-#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
-    if (s_view == VIEW_USB) return;
-#endif
     if (!s_root || s_view == VIEW_CLOSED) {
         return;
     }

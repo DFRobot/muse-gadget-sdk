@@ -11,6 +11,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "muse_link.h"
+#include "muse_voice_call.h"
 static const char *TAG = "sensors.events";
 static SemaphoreHandle_t s_lock;
 static bool s_busy, s_overflow;
@@ -31,7 +32,7 @@ bool muse_event_sender_init(void)
 
 bool muse_event_sender_ready(void)
 {
-    if (!s_lock || !muse_link_req_ready() || !muse_link_node_id()[0]) return false;
+    if (!s_lock || !muse_link_req_ready() || !muse_voice_call_device_id()[0]) return false;
     xSemaphoreTake(s_lock, portMAX_DELAY); bool ready = !s_busy; xSemaphoreGive(s_lock);
     return ready;
 }
@@ -54,6 +55,21 @@ static void finish(uint32_t generation, bool acknowledged)
     if (claimed) cb(ctx, acknowledged);
 }
 
+/* What the ack says about is_thread, as one fixed word for the log. The ack
+ * nests it beside message_id, and the nested layer wins even when it says
+ * false: unlike the ids below, a false is a value, not an absence, so only a
+ * layer that does not name the field at all falls through to the root.
+ * "invalid" is a field that is there but is not a JSON boolean (a string, a
+ * number, null): it says nothing about the chat, so it is not a false. */
+static const char *ack_is_thread(cJSON *reply, cJSON *root)
+{
+    cJSON *item = cJSON_GetObjectItem(reply, "is_thread");
+    if (!item && reply != root) item = cJSON_GetObjectItem(root, "is_thread");
+    if (!item) return "missing";
+    if (!cJSON_IsBool(item)) return "invalid";
+    return cJSON_IsTrue(item) ? "true" : "false";
+}
+
 static void response(void *ctx, int status, const uint8_t *data, size_t len, bool end)
 {
     uint32_t generation = (uint32_t)(uintptr_t)ctx;
@@ -71,10 +87,22 @@ static void response(void *ctx, int status, const uint8_t *data, size_t len, boo
     if (complete) {
         cJSON *root = cJSON_Parse(s_response);
         cJSON *result = cJSON_GetObjectItem(root, "result");
-        const char *id = cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_IsObject(result) ? result : root, "message_id"));
+        cJSON *reply = cJSON_IsObject(result) ? result : root;   /* where the ack's fields live */
+        const char *id = cJSON_GetStringValue(cJSON_GetObjectItem(reply, "message_id"));
         ok = s_status == 200 && !s_overflow && id && id[0];
-        ESP_LOGI(TAG, "%s %s: HTTP %d, message_id=%s", s_label,
-                 ok ? "acknowledged" : "failed", s_status, id ? id : "none");
+        /* Which chat the message landed in, if the ack names one: the only
+         * thing a later call can be compared against (values bounded). The
+         * ack nests them beside message_id, but take either layer. */
+        const char *session = cJSON_GetStringValue(cJSON_GetObjectItem(reply, "session_id"));
+        const char *thread = cJSON_GetStringValue(cJSON_GetObjectItem(reply, "thread_id"));
+        if (!session) session = cJSON_GetStringValue(cJSON_GetObjectItem(root, "session_id"));
+        if (!thread) thread = cJSON_GetStringValue(cJSON_GetObjectItem(root, "thread_id"));
+        ESP_LOGI(TAG, "%s %s: HTTP %d, message_id=%.80s (%u), session_id=%.24s (%u), thread_id=%.24s (%u), is_thread=%s",
+                 s_label, ok ? "acknowledged" : "failed", s_status,
+                 id ? id : "none", id ? (unsigned)strlen(id) : 0u,
+                 session ? session : "none", session ? (unsigned)strlen(session) : 0u,
+                 thread ? thread : "none", thread ? (unsigned)strlen(thread) : 0u,
+                 ack_is_thread(reply, root));
         cJSON_Delete(root);
         take_completion(generation, &done, &owner);
     }
@@ -100,7 +128,7 @@ void muse_event_sender_tick(int64_t now_us)
 bool muse_event_sender_send(const char *message, const char *label, sensor_event_send_cb cb, void *ctx)
 {
     if (!s_lock || !cb || !message || !label || !muse_link_req_ready()) return false;
-    const char *node = muse_link_node_id(); if (!node[0]) return false;
+    const char *node = muse_voice_call_device_id(); if (!node[0]) return false;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     if (s_busy) { xSemaphoreGive(s_lock); return false; }
     s_busy = true; s_started = esp_timer_get_time();

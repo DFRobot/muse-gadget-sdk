@@ -4,6 +4,7 @@
  */
 #include "gc2145.h"
 #include "../k10_camera_config.h"
+#include "../k10_camera_diag.h"
 #include <stdlib.h>
 #include <string.h>
 #include "camera.h"
@@ -11,6 +12,7 @@
 #include "esp_camera.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "img_converters.h"
@@ -49,7 +51,7 @@ static esp_err_t capture(camera_frame_t *out)
     if (err != ESP_OK) return err;
     vTaskDelay(pdMS_TO_TICKS(K10_CAMERA_RESET_RELEASE_MS));
 
-    const camera_config_t config = {
+    camera_config_t config = {
         .pin_pwdn = -1, .pin_reset = -1, .pin_xclk = K10_CAMERA_PIN_XCLK,
         .pin_sccb_sda = -1, .pin_sccb_scl = -1, .sccb_i2c_port = I2C_NUM_0,
         .pin_d0 = K10_CAMERA_PIN_D0, .pin_d1 = K10_CAMERA_PIN_D1, .pin_d2 = K10_CAMERA_PIN_D2, .pin_d3 = K10_CAMERA_PIN_D3,
@@ -67,6 +69,33 @@ static esp_err_t capture(camera_frame_t *out)
     ESP_LOGI(TAG, "start capture: internal free=%u largest=%u",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    /* A voice note or call can hold ~480 KB of PSRAM, so the full-size frame
+     * may not fit. Step down through the sizes instead of failing outright:
+     * QVGA needs only ~154 KB and still answers "what is this module". */
+    static const struct { framesize_t size; unsigned width, height; } candidates[] = {
+        { FRAMESIZE_VGA, 640, 480 },
+        { FRAMESIZE_QVGA, 320, 240 },
+    };
+    int chosen = -1;
+    for (size_t i = 0; i < sizeof candidates / sizeof candidates[0]; ++i) {
+        const size_t frame_need = candidates[i].width * candidates[i].height * 2 + 4096;
+        const int64_t memory_deadline = esp_timer_get_time() + 4000000;
+        while (heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) < frame_need &&
+               esp_timer_get_time() < memory_deadline) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+        const unsigned largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if ((unsigned)largest >= frame_need) { chosen = (int)i; break; }
+        ESP_LOGW(TAG, "PSRAM short for %ux%u (largest=%u need=%u), stepping down",
+                 candidates[i].width, candidates[i].height, largest, (unsigned)frame_need);
+    }
+    if (chosen < 0) { err = ESP_ERR_NO_MEM; goto done; }
+    ESP_LOGI(TAG, "PSRAM before init: free=%u largest=%u frame_need=%u at %ux%u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT),
+             (unsigned)(candidates[chosen].width * candidates[chosen].height * 2 + 4096),
+             candidates[chosen].width, candidates[chosen].height);
+    config.frame_size = candidates[chosen].size;
     err = esp_camera_init(&config);
     if (err != ESP_OK) goto done; /* Driver cleans up its failed init. */
     started = true;
@@ -85,22 +114,48 @@ static esp_err_t capture(camera_frame_t *out)
         err = ESP_ERR_NOT_SUPPORTED;
         goto done;
     }
+    /* GC2145 settings page 1, 0x13 is the AEC Y target (default 0x40). */
+    int aec_before = -1, aec_after = -1;
+    int aec_error = sensor->set_reg(sensor, 0xfe, 0xff, 1);
+    if (!aec_error) {
+        aec_before = sensor->get_reg(sensor, 0x13, 0xff);
+        aec_error = sensor->set_reg(sensor, 0x13, 0xff, K10_CAMERA_AEC_TARGET);
+        if (!aec_error) aec_after = sensor->get_reg(sensor, 0x13, 0xff);
+    }
+    int page_error = sensor->set_reg(sensor, 0xfe, 0xff, 0);
+    ESP_LOGI(TAG, "AEC target: before=0x%02x requested=0x%02x readback=0x%02x",
+             aec_before, K10_CAMERA_AEC_TARGET, aec_after);
+    if (aec_error || page_error || aec_before < 0 || aec_after != K10_CAMERA_AEC_TARGET) {
+        err = ESP_FAIL; goto done;
+    }
     /* Let auto-exposure settle; all buffers belong to this request, so no
      * cached image from a previous conversation can be returned. */
     for (int i = 0; i <= K10_CAMERA_WARMUP_FRAMES; ++i) {
         fb = esp_camera_fb_get();
         if (!fb) { err = ESP_ERR_TIMEOUT; goto done; }
+        int exposure_hi = sensor->get_reg(sensor, 0x03, 0xff);
+        int exposure_lo = sensor->get_reg(sensor, 0x04, 0xff);
+        int aec_enabled = sensor->get_reg(sensor, 0xb6, 0xff);
+        ESP_LOGI(TAG, "AE settle frame=%d exposure_hi=0x%02x exposure_lo=0x%02x aec=0x%02x",
+                 i, exposure_hi, exposure_lo, aec_enabled);
         if (i < K10_CAMERA_WARMUP_FRAMES) {
             esp_camera_fb_return(fb);
             fb = NULL;
             vTaskDelay(pdMS_TO_TICKS(K10_CAMERA_WARMUP_DELAY_MS));
         }
     }
-    if (fb->format != PIXFORMAT_RGB565 || fb->width != K10_CAMERA_WIDTH ||
-        fb->height != K10_CAMERA_HEIGHT || fb->len != fb->width * fb->height * 2) {
+    if (fb->format != PIXFORMAT_RGB565 || (int)fb->width != candidates[chosen].width ||
+        (int)fb->height != candidates[chosen].height || fb->len != fb->width * fb->height * 2) {
         err = ESP_ERR_INVALID_SIZE;
         goto done;
     }
+#if K10_CAMERA_JPEG_DUMP
+    /* The driver assigns fb->len from its own count, so this line records the
+     * geometry and PSRAM address the DMA actually filled. */
+    ESP_LOGI(TAG, "raw frame: %ux%u format=%d len=%u buf=%p",
+             (unsigned)fb->width, (unsigned)fb->height, (int)fb->format,
+             (unsigned)fb->len, (void *)fb->buf);
+#endif
     jpeg.data = heap_caps_malloc(K10_CAMERA_JPEG_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!jpeg.data) { err = ESP_ERR_NO_MEM; goto done; }
     bool encoded = frame2jpg_cb(fb, K10_CAMERA_JPEG_QUALITY, jpeg_write, &jpeg);
