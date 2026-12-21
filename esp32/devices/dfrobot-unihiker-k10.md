@@ -29,18 +29,18 @@ pairing, Wi-Fi, voice-input, reply-caption and menu flows.
 
 - Phone pairing and Wi-Fi through the Muse app.
 - Animated display and text replies.
-- Voice notes and hands-free calls in the same build. Press B to open the menu and A to select **Live call**. Press A again to hang up.
+- Hold A for a voice note, tap A to read the latest reply, or enable **Wake word** and say “Hey Muse” for a hands-free Wi-Fi call.
 - ES7243E microphone and NS4168 speaker drivers using the existing audio path.
 - Three RGB LEDs for setup, connection, recording, thinking and errors.
 
 
 ## What changed in K10 Full?
 
-The `muse-unihiker-k10-full` branch now enables real-time voice by default (`CONFIG_MUSE_REALTIME_VOICE=y`). The table compares this build with the [previous Full guide at `1a5e75d`](https://github.com/DFRobot/muse-gadget-sdk/blob/1a5e75d9188b2f486c01c4b0fee9510c9a3304d5/esp32/devices/dfrobot-unihiker-k10.md).
+This guide uses the K10 board profile **plus the wake-word overlay**. The board profile alone enables real-time voice but omits wake-word support and changes the short-press action. The table compares this build with the [previous Full guide at `1a5e75d`](https://github.com/DFRobot/muse-gadget-sdk/blob/1a5e75d9188b2f486c01c4b0fee9510c9a3304d5/esp32/devices/dfrobot-unihiker-k10.md).
 
-| Task | Full at `1a5e75d` | Current Full |
+| Task | Full at `1a5e75d` | Full with wake word |
 |---|---|---|
-| Talk to Muse | Hold A to record and release to send a voice note. | Keep voice notes or select **Live call** for a hands-free conversation. Press A to hang up. |
+| Talk to Muse | Hold A to record and release to send a voice note. | Hold A for a note or say “Hey Muse” with **Wake word** on. Press A to hang up. |
 | Get a reminder | High humidity triggers a message to Muse. | Enable **Light care** and set **Low light lux**. After three seconds below the threshold, K10 asks Muse for a spoken check-in. |
 | Answer a reminder | Send a new voice note. | When the spoken check-in finishes, K10 starts a call without a second greeting. The call ends if no speech is detected within 30 seconds of connection. |
 | Control a desk lamp | No dedicated P0 lamp commands. | Ask during a live call to turn the lamp on or off. Muse can also query the output state. |
@@ -59,7 +59,15 @@ Use ESP-IDF v6.0.3 and run commands from `esp32/`. The included USB data cable
 connects to the ESP32-S3's native USB Serial/JTAG (`303a:1001`). Several ESP32
 boards share that ID; verify the board and port before flashing.
 
-When upgrading from an older build, use a fresh build directory or check that `CONFIG_MUSE_REALTIME_VOICE=y` in `build-muse-dfrobot-unihiker-k10/sdkconfig`. An existing configuration can override the board defaults.
+Start with a fresh build directory. Use the same wake-word configuration for setup, build and flash. After configuration, check `build-muse-dfrobot-unihiker-k10-wakeword/sdkconfig` for all three settings:
+
+```ini
+CONFIG_MUSE_REALTIME_VOICE=y
+CONFIG_MUSE_WAKEWORD_ENABLE=y
+CONFIG_MUSE_LATEST_REPLY=y
+```
+
+If **Wake word** is missing, check the build configuration before troubleshooting pairing. The Bluetooth audio server is off in this build; calls use Wi-Fi.
 
 ### 1. Configure your SDK Token
 
@@ -73,12 +81,12 @@ To set it in the build configuration, run the following command on one line in
 an activated ESP-IDF terminal (Windows, macOS or Linux):
 
 ```sh
-idf.py -B build-muse-dfrobot-unihiker-k10 -DIDF_TARGET=esp32s3 -DSDKCONFIG=build-muse-dfrobot-unihiker-k10/sdkconfig "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;devices/sdkconfig.muse;devices/sdkconfig.muse-dfrobot-unihiker-k10" menuconfig
+idf.py -B build-muse-dfrobot-unihiker-k10-wakeword -DIDF_TARGET=esp32s3 -DSDKCONFIG=build-muse-dfrobot-unihiker-k10-wakeword/sdkconfig "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;devices/sdkconfig.muse;devices/sdkconfig.muse-dfrobot-unihiker-k10;devices/sdkconfig.muse-wakeword" menuconfig
 ```
 
 Open **ESP32 Device SDK > Muse Gadgets SDK token**, enter your Token, save,
 and exit. The setting is stored in the ignored file
-`build-muse-dfrobot-unihiker-k10/sdkconfig`. If editing that generated file
+`build-muse-dfrobot-unihiker-k10-wakeword/sdkconfig`. If editing that generated file
 directly, replace the placeholder below with your own Token:
 
 ```ini
@@ -95,13 +103,13 @@ over serial before it can pair.
 On Linux or macOS, use the existing helper:
 
 ```sh
-tools/muse/board.sh build k10
+MUSE_WAKEWORD=1 tools/muse/board.sh build k10
 ```
 
 On Windows, run this command on one line in an activated IDF PowerShell:
 
 ```powershell
-idf.py -B build-muse-dfrobot-unihiker-k10 -DIDF_TARGET=esp32s3 -DSDKCONFIG=build-muse-dfrobot-unihiker-k10/sdkconfig "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;devices/sdkconfig.muse;devices/sdkconfig.muse-dfrobot-unihiker-k10" build
+idf.py -B build-muse-dfrobot-unihiker-k10-wakeword -DIDF_TARGET=esp32s3 -DSDKCONFIG=build-muse-dfrobot-unihiker-k10-wakeword/sdkconfig "-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;devices/sdkconfig.muse;devices/sdkconfig.muse-dfrobot-unihiker-k10;devices/sdkconfig.muse-wakeword" build
 ```
 
 ### 3. Flash
@@ -109,7 +117,7 @@ idf.py -B build-muse-dfrobot-unihiker-k10 -DIDF_TARGET=esp32s3 -DSDKCONFIG=build
 On Linux or macOS:
 
 ```sh
-tools/muse/board.sh flash k10 YOUR_PORT
+MUSE_WAKEWORD=1 tools/muse/board.sh flash k10 YOUR_PORT
 ```
 
 For manual flashing, run the same `idf.py` arguments with `-p YOUR_PORT flash`
@@ -121,13 +129,19 @@ NVS. See the [SDK flashing instructions](../README.md).
 
 ## Use
 
-DFRobot's [K10 Muse walkthrough](https://www.unihiker.com/wiki/K10/Playground/muse_unihiker_k10/)
-shows the setup process. For the current Full firmware, use the build and flash instructions above.
+Enable Developer mode in the Muse phone app, add K10, press A to confirm pairing and configure Wi-Fi. Wait for K10 to connect. The controls below refer to the build above, not the older v0.1.0 download.
 
-Enable Developer mode in the Muse phone app, add K10, press A to confirm,
-and configure Wi-Fi. Hold A while speaking and release it to send. Muse's
-reply appears as captions and plays on the speaker when it includes audio. B
-opens or advances the menu; A selects its item.
+| Action | Controls |
+|---|---|
+| Send a voice note | From the awake home screen, hold A while speaking and release to send. |
+| Read the latest reply | Tap A on the home screen. In the reply viewer, press B to scroll and A to go back. |
+| Change settings | Press B to open the menu, then B to move through the items. Press A to change the selected setting. Select **Close menu** to exit. |
+| Start a hands-free call | Set **Wake word** to **On**, exit the menu and say “Hey Muse”. Wait for the call to connect, then speak without holding A. |
+| End a hands-free call | Press A during the call. |
+
+**Call greeting** controls the opening greeting; it does not start a call. **Echo cancel** controls echo cancellation. Turning **Wake word** off stops wake-word listening; it does not turn a short press of A into a call button.
+
+For a low-light check-in, set **Low light lux** and turn **Light care** on. This allows K10 to start a follow-up call with the microphone active after the spoken check-in. See [Try the desk lamp](#try-the-desk-lamp) for relay control and how to rearm the reminder.
 
 RGB: breathing amber for setup/offline, breathing blue for pairing/connecting,
 green for ready, blue for recording, breathing purple for thinking, and
