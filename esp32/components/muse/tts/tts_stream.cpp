@@ -7,7 +7,7 @@
 #include <cstdio>
 #include <new>
 
-#if CONFIG_MUSE_K10_CARTESIA
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_K10_CARTESIA
 #include "cJSON.h"
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"

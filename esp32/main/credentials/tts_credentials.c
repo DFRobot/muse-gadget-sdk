@@ -25,8 +25,11 @@ static bool load(muse_tts_config_t *out)
     config_key_lookup_t state = config_key_lookup(TTS_CONFIG_KEY);
     if (state == CONFIG_KEY_NOT_FOUND) return true;
     char encoded[TTS_CONFIG_BYTES] = {0};
-    if (state != CONFIG_KEY_FOUND || !config_get_str(TTS_CONFIG_KEY, encoded, sizeof(encoded))) return false;
-    cJSON *json = cJSON_Parse(encoded);
+    if (state != CONFIG_KEY_FOUND || !config_get_str(TTS_CONFIG_KEY, encoded, sizeof(encoded))) {
+        wipe(encoded, sizeof(encoded));
+        return false;
+    }
+    cJSON *json = cJSON_ParseWithOpts(encoded, NULL, true);
     const char *key = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(json, "api_key"));
     const char *voice = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(json, "voice"));
     const char *language = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(json, "language"));

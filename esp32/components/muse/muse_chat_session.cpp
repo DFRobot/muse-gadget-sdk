@@ -26,9 +26,9 @@
  *   2. POST /chat/stream with the transcript. The reply arrives as events on
  *      the connection's long-lived POST /chat/subscribe stream: one or more
  *      assistant messages, each delta.message_start / text_append / message_done.
- *   3. Each finished message uses tts/tts_stream for optional online speech,
- *      or is shown at reading pace when speech is disabled/unavailable.
- * A turn has no explicit end event; like Sidekick, it settles once every
+ *   3. Finished messages are shown at reading pace; configured K10 notes
+ *      can stream speech instead (see start_tts).
+ * A turn has no explicit end event; it settles once every
  * message is done and nothing has arrived for a few seconds.
  *
  * Everything network-side runs on one task. The voice task talks to it through
@@ -36,9 +36,17 @@
  * a stream buffer of reply audio. A generation number tags each turn so that
  * events and audio of a cancelled turn are dropped.
  *
+ * With CONFIG_MUSE_PHOTO_NOTES, a voice note can carry a photo taken at the
+ * press (muse_chat_attach_jpeg): after the release it goes up as an image item
+ * after the note's audio, in the same request, so Muse gets one message.
+ *
  * A typed turn (muse_hatch_text_turn, from the serial console) skips steps 1
  * and 3: the text goes to /chat/stream and the reply streams back to the
  * console as "@chat" lines instead of to the voice task.
+ *
+ * A realtime voice call (CONFIG_MUSE_REALTIME_VOICE, muse_voice_call.cpp)
+ * runs on the same connection and task, on streams of its own (K_CALL,
+ * K_END_CALL); this file only hands it their frames and polls it.
  */
 
 #include <atomic>
@@ -48,6 +56,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <strings.h>
 
 #include "esp_attr.h"
 #include "esp_crt_bundle.h"
@@ -56,6 +65,7 @@
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_tls.h"
+#include "network_proxy_tls.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 #include "freertos/queue.h"
@@ -69,12 +79,34 @@ extern "C" {
 #include "muse_account_api.h"
 #include "muse_link.h"
 #include "muse_settings.h"
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+#include "muse_state.h"
+#endif
 #include "muse_wifi.h"
 }
 #include "muse_chat_priv.h"
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_K10_CARTESIA
 #include "tts/tts_stream.h"
+#endif
+#include "muse_options.h"
+#include "sdkconfig.h"
+#if CONFIG_MUSE_REALTIME_VOICE
+#include "muse_voice_call_priv.h"
+#endif
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
+#include "muse_review.h"
+#endif
+#if CONFIG_MUSE_RESEND_NOTES
+#include "muse_resend.h"
+#endif
+
+#include "noise_device_key_attestation.h"
+#include "noise_device_key_auth.h"
+#include "noise_device_key_handshake.h"
+#include "noise_device_key_time.h"
 
 #include <xplat/noise/core/ClientSession.h>
+#include <xplat/noise/core/InitiatorHandshake.h>
 #include <xplat/noise/core/PsaCryptoBackend.h>
 #include <xplat/noise/core/ServiceCodec.h>
 
@@ -88,18 +120,32 @@ static const char *TAG = "muse_chat_session";
 
 #define MIC_RATE 16000
 #define DICT_RATE 24000
-#define DICT_CHUNK_BYTES 8192              /* ~170 ms at 24 kHz, as hatch-test sends */
+#define DICT_CHUNK_BYTES 8192              /* ~170 ms at 24 kHz */
 #define SCRATCH (64 * 1024)                /* inbound frames reassemble up to this */
 #define NDJSON_LINE_MAX (16 * 1024)               /* one NDJSON line / the chat ack */
 #define SUB_LINE_MAX (256 * 1024)          /* an event line grows its buffer up to this */
 #define CHAT_PART (16 * 1024)              /* one body chunk of a long typed message */
+#if CONFIG_MUSE_HATCH_COMPACT_BUFFERS       /* 2 MB of PSRAM: see its Kconfig help */
+#define MP3_BUF (128 * 1024)
+#define IN_BYTES (MIC_RATE * 2 * 2)        /* 2 s of mic backlog while connecting */
+#define OUT_BYTES (MIC_RATE * 2 * 1)       /* 1 s of decoded reply */
+#else
 #define MP3_BUF (512 * 1024)
-#define MP3_HOLD (1441 + 4)               /* the largest MP3 frame and the next header */
-#define MP3_POLL_ROOM (SCRATCH + 8192)     /* stop reading the socket below this much MP3 room */
 #define IN_BYTES (MIC_RATE * 2 * 8)        /* 8 s of mic backlog while connecting */
 #define OUT_BYTES (MIC_RATE * 2 * 2)       /* 2 s of decoded reply */
+#endif
+#define MP3_HOLD (1441 + 4)               /* the largest MP3 frame and the next header */
+#define MP3_POLL_ROOM (SCRATCH + 8192)     /* stop reading the socket below this much MP3 room */
+static_assert(MP3_BUF > MP3_POLL_ROOM + MP3_HOLD, "reads would stall with the MP3 buffer empty");
 #define EV_TEXT 72
-#define TEXT_MAX 1024                      /* a message's text, for captions timed to its speech */
+#define CAPTION_TEXT 1024                  /* a message's text, for captions timed to its speech */
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
+#define TEXT_MAX (32 * 1024)               /* the whole reply, kept for later review, in PSRAM */
+#else
+#define TEXT_MAX CAPTION_TEXT
+#endif
+/* The part of a message's kept text the automatic captions pace and show. */
+#define CAPTION_LEN(text) strnlen((text), CAPTION_TEXT - 1)
 #define SPEECH_CHARS_PER_S 14              /* until the speech's length is known */
 #define TEXT_CHARS_PER_S 16                /* speaker off: reading pace, a little over speech */
 #define TEXT_HOLD_S 2                      /* speaker off: how long a message's last lines stay up */
@@ -117,6 +163,10 @@ static const char *TAG = "muse_chat_session";
 #define TEXT_REPLY_TIMEOUT_US (5 * 60 * 1000000LL)   /* typed turns: agents can work a while */
 #define TEXT_TURN_CAP_US (15 * 60 * 1000000LL)
 #define TEXT_BUSY_HOLD_US (5 * 60 * 1000000LL)
+#define DETACH_US (20 * 1000000LL)         /* acked, Muse working, no reply yet: say so, and free the device */
+#define CARE_DEADLINE_US (45 * 1000000LL)  /* K10 light care: the reply's first row, and its audio's progress */
+#define PENDING_US (30 * 60 * 1000000LL)   /* how long a detached request's reply is waited for */
+#define PENDING_IDLE_US (10 * 1000000LL)   /* ... once Muse no longer says it's working */
 /*
  * The VM's streaming dictation has no ASR behind it right now, so each press
  * goes to the chat as a voice note, the way the phone app sends them, and the
@@ -130,18 +180,36 @@ static const char *TAG = "muse_chat_session";
 
 /* ---- Voice task <-> session task ---- */
 
-enum cmd_type_t : uint8_t { CMD_CONNECT, CMD_FORGET, CMD_BEGIN, CMD_END, CMD_CANCEL, CMD_TEXT, CMD_TEXT_CANCEL, CMD_WAKE };
+enum cmd_type_t : uint8_t {
+    CMD_CONNECT, CMD_FORGET, CMD_BEGIN, CMD_END, CMD_CANCEL, CMD_TEXT,
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+    CMD_UI_TEXT,
+#endif
+    CMD_TEXT_CANCEL, CMD_WAKE, CMD_INCOMING, CMD_OPTION,
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    CMD_CARE,                /* K10 light care: a message the sensor handed over */
+#endif
+#if CONFIG_MUSE_PHOTO_NOTES
+    CMD_PHOTO,
+#endif
+};
 
 struct cmd_t {
     cmd_type_t type;
     uint32_t gen;
-    char *text;              /* CMD_TEXT: malloc'd, freed by the session task */
+    char *text;              /* CMD_TEXT: malloc'd, freed by the session task; CMD_PHOTO: its base64 */
+#if CONFIG_MUSE_PHOTO_NOTES
+    size_t len = 0;          /* CMD_PHOTO: the base64's length */
+#endif
 };
 
 struct ev_t {
     muse_hatch_ev_t type;
     uint32_t gen;
     char text[EV_TEXT];
+#if CONFIG_MUSE_RESEND_NOTES
+    muse_chat_fail_t fail;   /* MUSE_HATCH_EV_ERROR: what it means for the note */
+#endif
 };
 
 static QueueHandle_t s_cmds, s_events;
@@ -165,7 +233,24 @@ static conn_t s_conn;
 static bool s_connected;
 static muse_hatch_vm_t s_vm;       /* cached per-VM credentials */
 static bool s_vm_direct;           /* s_vm.vm_token is the device token itself */
-static char s_host[MUSE_HOST_MAX + 1];
+/* How to authenticate on s_vm: a keyed device's VM gets the device-key
+ * handshake (the same driver as the control session), never the keyless
+ * one. Holds the device key while s_vm is cached; forget_vm() wipes it. */
+static muse_device_auth_t s_vm_auth;
+static uint16_t s_close_code;      /* code of the last WebSocket close frame */
+/* Constant false without device-key auth (main's Kconfig), so such a build
+ * links no device-key handshake. */
+static bool vm_keyed(void)
+{
+#if CONFIG_HOMEHUB_DEVICE_KEY_AUTH
+    return s_vm_auth.mode == MUSE_DEVICE_AUTH_KEYED;
+#else
+    return false;
+#endif
+}
+/* Where s_vm's credential may go: the provisioned server for device credentials,
+ * the Muse setting only for a token entered in Muse. Set with s_vm. */
+static char s_host[(MUSE_DEVICE_HOST_MAX > MUSE_HOST_MAX ? MUSE_DEVICE_HOST_MAX : MUSE_HOST_MAX) + 1];
 /* When to connect without a turn asking: once Wi-Fi is up, again with backoff
  * if that fails or the connection drops, not after an idle close. */
 static int64_t s_auto_next_us;
@@ -173,7 +258,7 @@ static int64_t s_auto_backoff_us = AUTO_RETRY_MIN_US;
 
 /* ---- Streams on the connection ---- */
 
-enum kind_t : uint8_t { K_NONE, K_SUB, K_DICT, K_CHAT, K_TTS };
+enum kind_t : uint8_t { K_NONE, K_SUB, K_DICT, K_CHAT, K_TTS, K_CALL, K_END_CALL, K_OPTION_STATE };
 
 struct stream_t {
     int64_t id;
@@ -181,7 +266,7 @@ struct stream_t {
     int status;
     int msg;                 /* K_TTS: index into the turn's messages */
     char *line;              /* NDJSON line / buffered body */
-    size_t cap;              /* line's size: NDJSON_LINE_MAX, grown for long event lines */
+    size_t cap;              /* line's size: NDJSON_LINE_MAX, grown for a long event line, then shrunk back */
     size_t len;
     bool overflow;
 };
@@ -198,11 +283,22 @@ enum tts_t : uint8_t { TTS_NONE, TTS_QUEUED, TTS_ACTIVE, TTS_FINISHED };
 struct msg_t {
     char id[80];
     size_t len;              /* reply text length so far */
+    size_t console_bytes;    /* raw text sent to the typed chat reader */
+    uint8_t marker_prefix;   /* potential opening delimiter held across deltas */
+    bool inside_marker, closing_bracket;
     char tail[128];          /* its last characters, for the caption */
     bool done;
     tts_t tts;
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    char parent[80];         /* what it says it answers, as the events name it */
+    bool care_follows_user;
+    char care_reply_chat[80];
+    bool held;               /* a care reply the acknowledgement hasn't proved ours */
+    bool dropped;            /* a care reply that never was ours: unseen, unspoken */
+#endif
     uint32_t pcm_start;      /* where its speech starts in the reply audio */
-    uint32_t pcm_frames;     /* how long it is; 0 until the MP3 has all arrived */
+    uint32_t pcm_frames;     /* estimated duration, refined as MP3 completes */
+    uint32_t pcm_end;        /* final queued cursor, including the caption hold */
 };
 
 struct resampler_t {
@@ -214,7 +310,14 @@ struct resampler_t {
 struct turn_t {
     phase_t phase;
     uint32_t gen;
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
+    uint32_t review;         /* this turn's identity for reply review (typed turns all have gen 0) */
+#endif
     bool text;               /* typed at the console: the reply goes there, unspoken */
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+    bool ui_text;            /* also drive on-screen THINKING/SPEAKING captions */
+    int64_t pace_us;
+#endif
     bool end_requested, end_sent, chat_posted, acked;
     int64_t dict_id, chat_id;
     int64_t start_us, end_sent_us, chat_us, last_event_us, last_content_us;
@@ -226,6 +329,13 @@ struct turn_t {
     size_t note_len;
     size_t pcm_bytes;        /* the note so far */
     size_t body_sent;
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_LATEST_REPLY
+    bool sent_note;
+#endif
+#if CONFIG_MUSE_RESEND_NOTES
+    bool note_up;            /* the note's last body chunk went out */
+    int note_status;         /* the note request's HTTP status, 0 before one */
+#endif
     char *texts;             /* MAX_MSGS * TEXT_MAX: each message's text */
     uint32_t pcm_out;        /* reply audio frames handed to the voice task */
     char committed[512];     /* finals that arrived before the half-close */
@@ -237,8 +347,10 @@ struct turn_t {
     bool agent_busy;
     /* TTS */
     int tts_msg;             /* message being fetched (or shown, speaker off), or -1 */
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_K10_CARTESIA
+    muse_tts_stream_t *speech; /* K10 note only; care keeps its Muse MP3 stream */
+#endif
     bool silent;             /* speaker off: tts_msg is paced by silence, not fetched */
-    muse_tts_stream_t *speech; /* independently owned PCM stream */
     uint8_t *mp3;            /* MP3_BUF */
     size_t mp3_len;
     bool mp3_ended;
@@ -246,27 +358,83 @@ struct turn_t {
     resampler_t down;
     int kbps;
     int down_rate;
+    bool detached;           /* the reply is slow: a notice is said, the turn ends, the reply starts another */
+    bool incoming;           /* plays a reply to a request that outlived its turn */
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    /* K10 light care: one Muse voice reply for the sensor's own event. */
+    bool care;
+    int64_t note_finished_us;
+    unsigned note_events;
+    bool native_note;   /* WAV note requesting Muse audio, not a care follow-up */
+    char care_user[80], care_chat[80], care_user_chat[80];
+    bool care_window_closed;
+    unsigned care_trace_count, care_user_seen, care_seq_drops, care_parse_errors, care_other;
+    char tts_id[80];         /* the reply whose audio is being fetched */
+    uint32_t tts_rx;         /* bytes that audio stream sent */
+    uint32_t tts_frames;     /* samples decode() produced from it */
+    int tts_status;          /* its HTTP status, 0 until a response frame */
+    bool tts_retried;        /* the older path was tried after a 404 */
+    int64_t tts_last_us;     /* last byte or frame: a stall, not a length, is what fails */
+#endif
+#if CONFIG_MUSE_PHOTO_NOTES
+    char *photo;             /* base64 JPEG to send after the note's audio, freed once sent or dropped */
+    size_t photo_len;
+#endif
+};
+
+/*
+ * A request Muse was still working on when its turn ended (turn_detach,
+ * pending_arm). Live deltas name no request, so its reply is known by the
+ * message row that names it (reply_to_message_id). That row is held until the
+ * voice task is idle and asks for it (muse_hatch_incoming), then played as a
+ * turn of its own (incoming_play). Forgotten once played, once Muse stops
+ * saying it's working (unless a row is held), or PENDING_US after it was armed.
+ */
+struct pending_t {
+    bool active;
+    bool busy;                   /* Muse's last word: still working */
+    int64_t armed_us, status_us; /* when it was armed, and Muse's last status */
+    char ids[2][80];             /* the request, as the ack named it */
+    char played[MAX_MSGS][80];   /* its messages already played */
+    int nplayed;
+    struct cJSON *replies;       /* its rows, held for the voice task (an array, at most MAX_MSGS) */
 };
 
 /* 10 KB, most of it the MP3 decoder: in PSRAM on boards that let static data go
  * there (the AIPI), so Wi-Fi setup and TLS have the internal RAM. */
 EXT_RAM_BSS_ATTR static turn_t s_turn;
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+static bool native_reply(void)
+{
+    return s_turn.care || s_turn.native_note;
+}
+#endif
+EXT_RAM_BSS_ATTR static pending_t s_pending;
+static muse_options_t *s_option_send, *s_option_save;
+static bool s_option_sending;
+static int64_t s_option_state_us;
+static std::atomic<bool> s_incoming{false};   /* a reply is held: muse_hatch_incoming() */
+static std::atomic<bool> s_incoming_used{false};   /* a voice task plays them (the Voice PE's doesn't) */
 
 /* Turn milestones, logged together when the turn ends. */
 enum mark_t : uint8_t { M_RELEASE, M_SENT, M_ACK, M_TEXT, M_DONE, M_TTS, M_MP3, M_AUDIO, M_COUNT };
 static const char *const MARK_NAMES[M_COUNT] = { "release", "sent", "ack", "text", "done", "tts", "mp3", "audio" };
 static int64_t s_marks[M_COUNT];
 static char s_reply_shown[EV_TEXT];   /* the pre-speech caption last sent */
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+#define SENT_PAGE_S 8                 /* how long each page of a touchscreen turn's prompt stays up */
+static char *s_sent;                  /* "SENT: <prompt>" of a touchscreen turn, shown until the reply */
+static int s_sent_slot;               /* the SENT_PAGE_S period whose page is up, -1 before the first */
+#endif
 
 static void mark(mark_t m);
-/* Cancellation is owned by the session; the provider only queries it. */
-static bool tts_is_current(uint32_t generation) { return generation == s_gen.load(); }
-
 static bool open_note(void);
 static void log_marks(void);
 static int16_t *s_pcm;       /* MINIMP3_MAX_SAMPLES_PER_FRAME */
 static int16_t *s_pcm16;     /* resampled output */
 static int64_t s_last_seq;
+static int64_t s_last_user_seq;
+static int64_t s_last_row_seq;   /* message rows are numbered in the chat's own order, apart from live events */
 
 static int64_t now_us(void)
 {
@@ -318,6 +486,11 @@ static void emit(muse_hatch_ev_t type, const char *text)
     } else if (text) {
         strlcpy(ev.text, text, sizeof(ev.text));
     }
+#if CONFIG_MUSE_RESEND_NOTES
+    if (type == MUSE_HATCH_EV_ERROR) {
+        ev.fail = muse_resend_failure(s_turn.note_status, s_turn.note_up);
+    }
+#endif
     /* Captions are lossy; the end of a turn, and whether the note got there, must get through. */
     TickType_t wait = (type == MUSE_HATCH_EV_DONE || type == MUSE_HATCH_EV_ERROR || type == MUSE_HATCH_EV_SENT)
                           ? pdMS_TO_TICKS(200)
@@ -325,10 +498,24 @@ static void emit(muse_hatch_ev_t type, const char *text)
     xQueueSend(s_events, &ev, wait);
 }
 
-/* ---- TLS / WebSocket (from hatch-link's noise_control.cpp) ---- */
+/* ---- TLS / WebSocket (from Link's main/noise_control.cpp) ---- */
+
+/* BLE-only builds (CONFIG_MUSE_GADGET_BLE_STANDALONE): Wi-Fi never starts, so
+ * this session never connects (ensure_connected stops at muse_wifi_connected())
+ * and no TLS connection exists. kNoNet says so to the compiler, which keeps
+ * TLS, HTTP and the IP stack out of the image (about 300 KB on the
+ * ESP-Mosaico); the session's task and its state behave as before. */
+#if CONFIG_MUSE_GADGET_BLE_STANDALONE
+static constexpr bool kNoNet = true;
+#else
+static constexpr bool kNoNet = false;
+#endif
 
 static bool write_all(esp_tls_t *tls, const void *buf, size_t len)
 {
+    if (kNoNet) {
+        return false;
+    }
     const uint8_t *p = static_cast<const uint8_t *>(buf);
     int64_t deadline = now_us() + IO_TIMEOUT_US;
     while (len) {
@@ -352,6 +539,9 @@ static bool write_all(esp_tls_t *tls, const void *buf, size_t len)
 /* Reads exactly len bytes, waiting up to the I/O timeout. */
 static bool read_all(esp_tls_t *tls, uint8_t *buf, size_t len)
 {
+    if (kNoNet) {
+        return false;
+    }
     int64_t deadline = now_us() + IO_TIMEOUT_US;
     while (len) {
         if (now_us() >= deadline) {
@@ -422,10 +612,14 @@ static bool ws_send_ping(esp_tls_t *tls)
 /*
  * Reads one WebSocket frame. With `wait` false, returns -2 at once if nothing
  * is pending. Returns the payload length, -3 for a ping/pong (answered here),
- * 0 when the peer closed, -1 on error.
+ * 0 when the peer closed, NOISE_DEVICE_KEY_WS_RECV_CLOSED for a close frame (its code in
+ * s_close_code), -1 on error.
  */
 static ssize_t ws_recv(esp_tls_t *tls, uint8_t *buf, size_t cap, bool wait)
 {
+    if (kNoNet) {
+        return -1;
+    }
     uint8_t hdr[2];
     int64_t deadline = now_us() + IO_TIMEOUT_US;
     for (;;) {
@@ -474,6 +668,12 @@ static ssize_t ws_recv(esp_tls_t *tls, uint8_t *buf, size_t cap, bool wait)
         ESP_LOGE(TAG, "WS frame too large: %llu", (unsigned long long)plen);
         return -1;
     }
+    /* RFC 6455 §5.5: control frames carry at most 125 bytes, and a pong's
+     * 7-bit length couldn't echo more. Fail the connection, as Link does. */
+    if (opcode >= 0x8 && plen > 125) {
+        ESP_LOGE(TAG, "WS control frame too large: %llu", (unsigned long long)plen);
+        return -1;
+    }
     if (!read_all(tls, buf, plen)) {
         return -1;
     }
@@ -483,8 +683,9 @@ static ssize_t ws_recv(esp_tls_t *tls, uint8_t *buf, size_t cap, bool wait)
         }
     }
     if (opcode == 0x8) {
-        ESP_LOGW(TAG, "WS close frame");
-        return -1;
+        s_close_code = noise_device_key_ws_close_code(buf, plen);
+        ESP_LOGW(TAG, "WS close frame: code %u", (unsigned)s_close_code);
+        return NOISE_DEVICE_KEY_WS_RECV_CLOSED;
     }
     if (opcode == 0x9) {
         uint8_t pong[6] = { 0x8A, (uint8_t)(0x80 | plen), 0, 0, 0, 0 };   /* mask key 0 */
@@ -500,7 +701,7 @@ static ssize_t ws_recv(esp_tls_t *tls, uint8_t *buf, size_t cap, bool wait)
     return (ssize_t)plen;
 }
 
-/* Query escaping as hatch-link's noise_upgrade.h: keeps RFC 3986 unreserved plus !~*'(). */
+/* Query escaping as Link's main/noise_upgrade.h: keeps RFC 3986 unreserved plus !~*'(). */
 static void query_escape(const char *in, char *out, size_t cap)
 {
     static const char *hex = "0123456789ABCDEF";
@@ -521,15 +722,28 @@ static void query_escape(const char *in, char *out, size_t cap)
 /* Returns the HTTP status of the upgrade (101 on success), or 0. */
 static int ws_upgrade(esp_tls_t *tls, const char *vm_id, const char *token)
 {
+    if (kNoNet) {
+        return 0;
+    }
     char id[3 * 128 + 1];
     query_escape(vm_id, id, sizeof(id));
-    size_t cap = 512 + strlen(id) + strlen(token) + strlen(s_host);
+    /* The VM takes the app identity of every request on this connection from
+     * the upgrade's app_id (it drops a per-request x-app-id), and voice calls
+     * need one. */
+    char app[3 * 64 + 16] = "";
+#if CONFIG_MUSE_REALTIME_VOICE
+    if (CONFIG_MUSE_REALTIME_VOICE_APP_ID[0]) {
+        strcpy(app, "&app_id=");
+        query_escape(CONFIG_MUSE_REALTIME_VOICE_APP_ID, app + 8, sizeof(app) - 8);
+    }
+#endif
+    size_t cap = 512 + strlen(id) + strlen(app) + strlen(token) + strlen(s_host);
     char *req = static_cast<char *>(malloc(cap));
     if (!req) {
         return 0;
     }
     int len = snprintf(req, cap,
-                       "GET " NOISE_PATH "?vm_id=%s HTTP/1.1\r\n"
+                       "GET " NOISE_PATH "?vm_id=%s%s HTTP/1.1\r\n"
                        "Host: %s\r\n"
                        "Authorization: Bearer %s\r\n"
                        "Upgrade: websocket\r\n"
@@ -537,7 +751,7 @@ static int ws_upgrade(esp_tls_t *tls, const char *vm_id, const char *token)
                        "Sec-WebSocket-Version: 13\r\n"
                        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
                        "\r\n",
-                       id, s_host, token);
+                       id, app, s_host, token);
     bool sent = write_all(tls, req, len);
     free(req);
     if (!sent) {
@@ -573,8 +787,13 @@ static int ws_upgrade(esp_tls_t *tls, const char *vm_id, const char *token)
             break;
         }
     }
-    if (have >= 12 && !memcmp(hdr, "HTTP/", 5)) {
-        status = atoi(hdr + 9);
+    /* The status line's 3 digits, from the bytes read only: hdr has no NUL
+     * and a response can fill all of it (as Link's noise_upgrade_status_code,
+     * main/noise_upgrade.h). */
+    const char *code = hdr + 9;
+    if (have >= 12 && !memcmp(hdr, "HTTP/", 5) && code[0] >= '0' && code[0] <= '9' && code[1] >= '0' &&
+        code[1] <= '9' && code[2] >= '0' && code[2] <= '9') {
+        status = (code[0] - '0') * 100 + (code[1] - '0') * 10 + (code[2] - '0');
     }
     free(hdr);
     return status;
@@ -609,6 +828,97 @@ static bool noise_handshake(conn_t *c)
     return c->session->isEstablished();
 }
 
+/* ---- Device-key handshake (shared with the control session) ---- */
+
+static bool device_ws_send(void *ctx, const uint8_t *data, size_t len)
+{
+    return ws_send_binary(static_cast<conn_t *>(ctx)->tls, data, len);
+}
+
+static int device_ws_recv(void *ctx, uint8_t *buf, size_t cap, uint16_t *close_code)
+{
+    ssize_t n = -3;
+    /* ws_recv() answers pings itself and reports them; keep waiting for msg2. */
+    for (int control = 0; n == -3 && control < 8; control++) {
+        n = ws_recv(static_cast<conn_t *>(ctx)->tls, buf, cap, true);
+    }
+    if (n > 0) {
+        return (int)n;
+    }
+    if (n == 0 || n == NOISE_DEVICE_KEY_WS_RECV_CLOSED) {
+        *close_code = n == 0 ? 0 : s_close_code;
+        return NOISE_DEVICE_KEY_WS_RECV_CLOSED;
+    }
+    return NOISE_DEVICE_KEY_WS_RECV_FAILED;
+}
+
+static bool device_trusted_now(void *ctx, uint64_t *now_unix_s)
+{
+    (void)ctx;
+    return noise_device_key_time_trusted_now(now_unix_s) == NOISE_DEVICE_KEY_TIME_TRUSTED;
+}
+
+/* What the settings screen shows for a device-key failure (fits err[48]). */
+static const char *device_auth_error(noise_device_key_auth_result_t result)
+{
+    switch (result) {
+    case NOISE_DEVICE_KEY_AUTH_KEY_UNKNOWN:
+    case NOISE_DEVICE_KEY_AUTH_KEY_REVOKED:
+    case NOISE_DEVICE_KEY_AUTH_KEY_UNUSABLE:
+        return "Device needs pairing again";
+    case NOISE_DEVICE_KEY_AUTH_STORE_LOCKED:
+        return "VM locked: unlock it in the app";
+    case NOISE_DEVICE_KEY_AUTH_REJECTED:
+        return "VM refused this device";
+    case NOISE_DEVICE_KEY_AUTH_UNAVAILABLE:
+        return "VM device auth unavailable";
+    case NOISE_DEVICE_KEY_AUTH_VM_PROOF_MISMATCH:
+    case NOISE_DEVICE_KEY_AUTH_HANDSHAKE_INVALID:
+        return "VM failed the device-key check";
+    case NOISE_DEVICE_KEY_AUTH_ATTESTATION_FAILED:
+        return "VM attestation failed";
+    case NOISE_DEVICE_KEY_AUTH_TIME_UNTRUSTED:
+        return "Waiting for network time";
+    case NOISE_DEVICE_KEY_AUTH_LOCAL_ERROR:
+        return "Device-side error, retrying";
+    default:
+        return "Noise handshake failed";
+    }
+}
+
+static noise_device_key_auth_result_t device_handshake(conn_t *c, noise_device_key_handshake_outcome_t *outcome)
+{
+    noise_device_key_io_t io = { c, device_ws_send, device_ws_recv };
+    noise_device_key_handshake_params_t params = {};
+    params.device_key = s_vm_auth.key;
+    params.key_id = s_vm_auth.key_id;
+#if CONFIG_HOMEHUB_DEV_SKIP_ATTESTATION
+    params.require_attestation = false;
+    if (s_vm_auth.attested) {
+        ESP_LOGW(TAG, "dev build: SKIPPING attestation");
+    }
+#else
+    params.require_attestation = s_vm_auth.attested;
+#endif
+    params.trusted_now = device_trusted_now;
+#if NOISE_DEVICE_KEY_ATTESTATION
+    params.verify_attestation = noise_device_key_attestation_verify_on_worker;
+#endif
+    params.monotonic_us = now_us;
+    params.msg_buf = c->rx;
+    params.msg_buf_cap = SCRATCH;
+    params.max_msg2_payload = SCRATCH - InitiatorHandshake::kMinMessage2Size;
+    params.alloc = psram_alloc;
+    params.free = heap_caps_free;
+    noise_device_key_auth_result_t result = noise_device_key_handshake(*c->crypto, *c->session, io, params, outcome);
+    if (result == NOISE_DEVICE_KEY_AUTH_OK && outcome->authenticated_unix_s) {
+        noise_device_key_time_note_authenticated(outcome->authenticated_unix_s);
+    }
+    ESP_LOGI(TAG, "device-key handshake: %s (%s)", noise_device_key_auth_result_name(result),
+             outcome->detail ? outcome->detail : "");
+    return result;
+}
+
 static bool flush_outbound(conn_t *c)
 {
     while (c->session->HasOutboundWebSocketPayload()) {
@@ -639,6 +949,21 @@ static stream_t *find_stream(int64_t id)
 static bool alive(const stream_t *s, int64_t id)
 {
     return s->kind != K_NONE && s->id == id;
+}
+
+/* A long event line doubles its buffer (feed_lines()); between lines it goes
+ * back to NDJSON_LINE_MAX, so one long reply doesn't hold PSRAM until reboot.
+ * Only when empty: a shrink that fails keeps the larger buffer. */
+static void shrink_line(stream_t *s)
+{
+    if (s->len || s->cap <= NDJSON_LINE_MAX) {
+        return;
+    }
+    char *small = static_cast<char *>(heap_caps_realloc(s->line, NDJSON_LINE_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (small) {
+        s->line = small;
+        s->cap = NDJSON_LINE_MAX;
+    }
 }
 
 static void close_stream(stream_t *s)
@@ -710,6 +1035,7 @@ static int64_t open_stream(kind_t kind, const char *verb, const char *path, cons
     slot->msg = -1;
     slot->len = 0;
     slot->overflow = false;
+    shrink_line(slot);   /* a stream ended inside a long line's handler kept its buffer */
     ESP_LOGI(TAG, "stream %lld: %s %s", (long long)id, verb, path);
     return id;
 }
@@ -730,7 +1056,9 @@ static bool send_body(int64_t id, const uint8_t *data, size_t len, bool end_body
 
 static void disconnect(const char *why)
 {
-    if (s_conn.tls) {
+    muse_options_disconnected();
+    s_option_sending = false;
+    if (!kNoNet && s_conn.tls) {
         ESP_LOGI(TAG, "disconnect: %s", why);
         esp_tls_conn_destroy(s_conn.tls);
     }
@@ -749,8 +1077,13 @@ static void disconnect(const char *why)
     s_conn = conn_t{};
     for (auto &s : s_streams) {
         s.kind = K_NONE;
+        s.len = 0;
+        shrink_line(&s);   /* not held while disconnected */
     }
     s_connected = false;
+#if CONFIG_MUSE_REALTIME_VOICE
+    muse_voice_call_disconnected();
+#endif
 }
 
 static void forget_vm(void)
@@ -758,6 +1091,8 @@ static void forget_vm(void)
     free(s_vm.vm_token);
     s_vm = muse_hatch_vm_t{};
     s_vm_direct = false;
+    memset(&s_vm_auth, 0, sizeof(s_vm_auth));
+    s_host[0] = '\0';
 }
 
 /* Fills s_vm from the account API (or the token itself). */
@@ -769,13 +1104,27 @@ static bool resolve_vm(char *err, size_t err_cap)
     char want[MUSE_VM_MAX + 1];
     muse_settings_hatch_vm(want);
     if (!muse_settings_hatch_token_len()) {
-        /* No token of our own: use Link's Hatch account. */
-        if (muse_link_hatch_vm(want, s_vm.vm_id, sizeof(s_vm.vm_id), s_vm.vm_name, sizeof(s_vm.vm_name),
-                               &s_vm.vm_token)) {
-            ESP_LOGI(TAG, "VM %s (%s) via Link", s_vm.vm_id, s_vm.vm_name);
+        /* No token of our own: use the device's Muse account and device key,
+         * when it has one, on the server the device was provisioned with. The
+         * Muse server setting never receives the device's bearer. */
+        bool found = muse_link_hatch_vm(want, s_vm.vm_id, sizeof(s_vm.vm_id), s_vm.vm_name,
+                                        sizeof(s_vm.vm_name), &s_vm.vm_token, s_host,
+                                        sizeof(s_host), &s_vm_auth);
+        if (found && !s_host[0]) {
+            found = false;
+        }
+        if (found && s_vm_auth.mode != MUSE_DEVICE_AUTH_UNUSABLE) {
+            ESP_LOGI(TAG, "VM %s (%s) via device account, %s", s_vm.vm_id, s_vm.vm_name,
+                     s_vm_auth.mode == MUSE_DEVICE_AUTH_KEYED ? "device key" : "keyless");
             return true;
         }
-        strlcpy(err, muse_link_hatch_linked() ? "Can't reach Muse's server" : "Not paired", err_cap);
+        bool unusable = s_vm_auth.mode == MUSE_DEVICE_AUTH_UNUSABLE;
+        forget_vm();
+        if (unusable) {
+            strlcpy(err, device_auth_error(NOISE_DEVICE_KEY_AUTH_KEY_UNUSABLE), err_cap);
+        } else {
+            strlcpy(err, muse_link_hatch_linked() ? "Can't reach Muse's server" : "Not paired", err_cap);
+        }
         return false;
     }
     char *token = static_cast<char *>(malloc(MUSE_TOKEN_MAX + 1));
@@ -783,6 +1132,10 @@ static bool resolve_vm(char *err, size_t err_cap)
         strlcpy(err, "Out of memory", err_cap);
         return false;
     }
+    /* Muse's own token goes to Muse's own server setting. */
+    char host[MUSE_HOST_MAX + 1];
+    muse_settings_hatch_host(host);
+    strlcpy(s_host, host[0] ? host : "hatch.metaaivm.com", sizeof(s_host));
     muse_settings_hatch_token(token);
     int rc = muse_hatch_api_find_vm(token, want, &s_vm);
     if (rc == 0) {
@@ -806,15 +1159,76 @@ static bool resolve_vm(char *err, size_t err_cap)
 
 static bool open_subscription(void)
 {
-    s_last_seq = 0;
+    s_last_seq = s_last_row_seq = s_last_user_seq = 0;
     s_conn.sub_id = open_stream(K_SUB, "POST", "/chat/subscribe", "application/json", "application/x-ndjson", "{}",
                                 true);
     return s_conn.sub_id != 0;
 }
 
+#if CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
+/* TLS session resumption for the voice session's WebSocket, as Link's own
+ * (main/noise_control.cpp, CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS): a
+ * reconnect offers the last session, and an edge that kept it resumes (no
+ * certificate chain, no ECDHE); one it doesn't resume falls back to a full
+ * handshake, verified against the same CA bundle. Kept per host.
+ * Session-task-owned. */
+static esp_tls_client_session_t *s_tls_session;
+static char *s_tls_session_host;
+
+static void tls_resume_forget(void)
+{
+    if (s_tls_session) {
+        esp_tls_free_client_session(s_tls_session);
+    }
+    free(s_tls_session_host);
+    s_tls_session = nullptr;
+    s_tls_session_host = nullptr;
+}
+
+static void tls_resume_offer(esp_tls_cfg_t &cfg)
+{
+    if (s_tls_session && (!s_tls_session_host || strcmp(s_tls_session_host, s_host) != 0)) {
+        tls_resume_forget();
+    }
+    cfg.client_session = s_tls_session;
+}
+
+static void tls_resume_keep(esp_tls_t *tls)
+{
+    esp_tls_client_session_t *fresh = esp_tls_get_client_session(tls);
+    char *copy = fresh ? strdup(s_host) : nullptr;
+    if (!copy) {
+        if (fresh) {
+            esp_tls_free_client_session(fresh);
+        }
+        tls_resume_forget();
+        return;
+    }
+    tls_resume_forget();
+    s_tls_session = fresh;
+    s_tls_session_host = copy;
+}
+#endif
+
 static bool connect_once(char *err, size_t err_cap, int *http_status)
 {
     *http_status = 0;
+    if (kNoNet) {
+        return false;
+    }
+#if !CONFIG_HOMEHUB_DEV_SKIP_ATTESTATION
+    /* As the control session does: without trusted time the attestation
+     * check would fail anyway, so don't make the VM produce one. */
+    if (vm_keyed() && s_vm_auth.attested
+        && noise_device_key_time_trusted_now(nullptr) != NOISE_DEVICE_KEY_TIME_TRUSTED) {
+        strlcpy(err, device_auth_error(NOISE_DEVICE_KEY_AUTH_TIME_UNTRUSTED), err_cap);
+        return false;
+    }
+#endif
+    if (!s_host[0]) {
+        strlcpy(err, "No Muse server", err_cap);
+        return false;
+    }
     conn_t &c = s_conn;
     c.tls = esp_tls_init();
     if (!c.tls) {
@@ -822,13 +1236,24 @@ static bool connect_once(char *err, size_t err_cap, int *http_status)
         return false;
     }
     esp_tls_cfg_t cfg = {};
-    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;   // a fallback full handshake verifies as always
     cfg.timeout_ms = 15000;
+#if CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
+    tls_resume_offer(cfg);
+#endif
     int64_t t0 = now_us();
-    if (esp_tls_conn_new_sync(s_host, strlen(s_host), NOISE_PORT, &cfg, c.tls) != 1) {
+    if (network_proxy_tls_connect(s_host, strlen(s_host), NOISE_PORT, &cfg, c.tls) != 1) {
         snprintf(err, err_cap, "Can't reach %s", s_host);
+#if CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
+        tls_resume_forget();   // never retry with a session that may be what failed
+#endif
         return false;
     }
+#if CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
+    ESP_LOGI(TAG, "TLS in %lld ms%s", (long long)((now_us() - t0) / 1000),
+             cfg.client_session ? ", last session offered" : "");
+    tls_resume_keep(c.tls);
+#endif
     int status = ws_upgrade(c.tls, s_vm.vm_id, s_vm.vm_token);
     *http_status = status;
     if (status != 101) {
@@ -854,7 +1279,17 @@ static bool connect_once(char *err, size_t err_cap, int *http_status)
         strlcpy(err, "Out of memory", err_cap);
         return false;
     }
-    if (!noise_handshake(&c)) {
+    if (vm_keyed()) {
+        noise_device_key_handshake_outcome_t outcome = {};
+        noise_device_key_auth_result_t result = device_handshake(&c, &outcome);
+        if (result != NOISE_DEVICE_KEY_AUTH_OK) {
+            strlcpy(err, device_auth_error(result), err_cap);
+            return false;
+        }
+    } else if (s_vm_auth.mode != MUSE_DEVICE_AUTH_KEYLESS) {
+        strlcpy(err, device_auth_error(NOISE_DEVICE_KEY_AUTH_KEY_UNUSABLE), err_cap);
+        return false;
+    } else if (!noise_handshake(&c)) {
         strlcpy(err, "Noise handshake failed", err_cap);
         return false;
     }
@@ -880,14 +1315,10 @@ static bool ensure_connected(void)
     if (s_connected) {
         return true;
     }
-    if (!muse_hatch_configured() || !muse_wifi_connected()) {
+    if (kNoNet || !muse_hatch_configured() || !muse_wifi_connected()) {
         return false;
     }
     muse_hatch_report(MUSE_HATCH_TESTING, "Connecting...");
-    muse_settings_hatch_host(s_host);
-    if (!s_host[0]) {
-        strlcpy(s_host, "hatch.metaaivm.com", sizeof(s_host));
-    }
     char err[48] = "";
     for (int attempt = 0; attempt < 2; attempt++) {
         if (!resolve_vm(err, sizeof(err))) {
@@ -895,9 +1326,9 @@ static bool ensure_connected(void)
         }
         int status;
         if (connect_once(err, sizeof(err), &status)) {
-            char detail[48] = "Connected to ";
-            strlcat(detail, s_vm.vm_name[0] ? s_vm.vm_name : s_vm.vm_id, sizeof(detail));
-            muse_hatch_report(MUSE_HATCH_REACHABLE, detail);
+            /* The settings page shows the VM in its VM ID row. */
+            muse_hatch_report_vm(s_vm.vm_id);
+            muse_hatch_report(MUSE_HATCH_REACHABLE, "");
             return true;
         }
         disconnect(err);
@@ -956,41 +1387,129 @@ static void turn_reset_streams(void)
     }
 }
 
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+static void care_wait_forget(void);
+#endif
+
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+/* Diagnostics only: this short-lived tag is never used for ownership. */
+static unsigned note_tag(const char *id)
+{
+    if (!id || !*id) return 0;
+    unsigned tag = 2166136261u ^ (unsigned)s_turn.start_us;
+    while (*id) tag = (tag ^ (unsigned char)*id++) * 16777619u;
+    return tag;
+}
+
+static unsigned note_ms(void)
+{
+    return (unsigned)((now_us() - s_turn.start_us) / 1000);
+}
+#endif
+
 static void turn_finish(void)
 {
+    if (s_option_sending) {
+        muse_options_result(s_option_send->generation, MUSE_OPTIONS_UNCERTAIN, false,
+                            "Check the Muse app before answering again.");
+        s_option_sending = false;
+    }
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    if (s_turn.native_note && s_turn.phase != P_IDLE) {
+        s_turn.note_finished_us = now_us();
+        ESP_LOGI(TAG, "note_diag finish ms=%u count=%u busy=%d connected=%d",
+                 note_ms(), (unsigned)s_turn.nmsgs, s_turn.agent_busy, s_connected);
+    }
+    care_wait_forget();   /* its turn ended before the subscription was ready */
+#endif
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_K10_CARTESIA
     muse_tts_stream_close(s_turn.speech);
     s_turn.speech = nullptr;
+#endif
     turn_reset_streams();
     s_turn.phase = P_IDLE;
     s_turn.dict_id = s_turn.chat_id = 0;
     s_turn.tts_msg = -1;
     s_turn.silent = false;
     s_turn.mp3_len = 0;
+#if CONFIG_MUSE_PHOTO_NOTES
+    free(s_turn.photo);   /* never sent: the note was cancelled, failed or replaced */
+    s_turn.photo = nullptr;
+#endif
 }
 
 static void turn_fail(const char *why)
 {
+    if (s_option_sending) {
+        muse_options_result(s_option_send->generation, MUSE_OPTIONS_UNCERTAIN, false,
+                            "Check the Muse app before answering again.");
+        s_option_sending = false;
+    }
     ESP_LOGW(TAG, "turn failed: %s", why);
     if (s_turn.text) {
         muse_hatch_console("error", why, nullptr);
     }
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+    if (s_turn.ui_text) {
+        muse_state_set_progress(0);
+        muse_state_set_mode(MUSE_MODE_IDLE);
+        muse_state_set_caption("%s", why);
+    }
+#endif
     emit(MUSE_HATCH_EV_ERROR, why);
     turn_finish();
 }
 
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+static int care_drop_held(void);
+static bool care_any_proven(void);
+#endif
+
 /* Ends the turn once its reply is in; `complete` is false when it was cut off. */
 static void turn_done(bool complete)
 {
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    if (native_reply()) {
+        ESP_LOGI(TAG, "care: summary userSeen=%u userBound=%d closed=%d seqDrops=%u badLines=%u other=%u",
+                 s_turn.care_user_seen, (s_turn.care_user[0] && (!strcmp(s_turn.care_user, s_turn.user_ids[0]) || !strcmp(s_turn.care_user, s_turn.user_ids[1]))), s_turn.care_window_closed,
+                 s_turn.care_seq_drops, s_turn.care_parse_errors, s_turn.care_other);
+        const int unproven = care_drop_held();
+        if (s_turn.native_note) ESP_LOGI(TAG, "note_diag end ms=%u count=%u complete=%d unproven=%d quiet=%u busy=%d",
+            note_ms(), (unsigned)s_turn.nmsgs, complete, unproven,
+            (unsigned)((now_us() - s_turn.last_event_us) / 1000), s_turn.agent_busy);
+        /* Ids, status and counts only: the reply's words and audio never reach the log. */
+        ESP_LOGI(TAG, "care end: user=%s reply=%s http=%d bytes=%u frames=%u complete=%d unproven=%d",
+                 s_turn.user_ids[0][0] ? s_turn.user_ids[0] : "-",
+                 s_turn.tts_id[0] ? s_turn.tts_id : "-", s_turn.tts_status,
+                 (unsigned)s_turn.tts_rx, (unsigned)s_turn.tts_frames, complete, unproven);
+        if (!care_any_proven()) {
+            /* Muse answered, but nothing proved the answer was this request's. */
+            turn_fail("NO REPLY FROM MUSE");
+            return;
+        }
+    }
+#endif
     if (s_turn.text) {
         muse_hatch_console("done", nullptr, "\"messages\":%d,\"complete\":%s", s_turn.nmsgs,
                            complete ? "true" : "false");
     }
-    emit(MUSE_HATCH_EV_DONE, nullptr);
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+    if (s_turn.ui_text) {
+        muse_state_set_progress(0);
+        muse_state_set_mode(MUSE_MODE_IDLE);
+        muse_state_set_caption("%s", "");
+    }
+#endif
+    emit(MUSE_HATCH_EV_DONE, complete ? nullptr : "REPLY INCOMPLETE");
     turn_finish();
 }
 
 /* Ends any turn in progress and starts a fresh one. False if Hatch can't be reached. */
-static bool turn_start(uint32_t gen, bool text)
+static bool turn_start(uint32_t gen, bool text
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+                       , bool ui_text = false, const char *prompt_text = nullptr
+#endif
+)
 {
     if (s_turn.phase != P_IDLE) {
         if (s_turn.text) {
@@ -1007,12 +1526,44 @@ static bool turn_start(uint32_t gen, bool text)
     s_turn.note = note;
     s_turn.texts = texts;
     s_turn.gen = gen;
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
+    s_turn.review = muse_review_turn();
+#endif
     s_turn.text = text;
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+    s_turn.ui_text = ui_text;
+#endif
     s_turn.tts_msg = -1;
     memset(s_marks, 0, sizeof(s_marks));
     s_reply_shown[0] = '\0';
     s_turn.start_us = now_us();
     resampler_init(&s_turn.up, MIC_RATE, DICT_RATE);
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+    free(s_sent);
+    s_sent = nullptr;
+    s_sent_slot = -1;
+    if (ui_text) {
+        if (prompt_text && prompt_text[0]) {
+            /* The whole prompt, however long: its pages take turns on screen. */
+            size_t n = strlen(prompt_text) + sizeof("SENT: ");
+            s_sent = static_cast<char *>(psram_alloc(n));
+            if (s_sent) {
+                snprintf(s_sent, n, "SENT: %s", prompt_text);
+            }
+        }
+        muse_state_set_asleep(false);
+        muse_state_poke();
+        muse_state_set_progress(0);
+        muse_state_set_mode(MUSE_MODE_THINKING);
+        char page[MUSE_CAPTION_MAX];
+        if (s_sent && muse_hatch_caption_at(s_sent, 0, page, sizeof(page)) && page[0]) {
+            strlcpy(s_reply_shown, page, sizeof(s_reply_shown));
+            muse_state_set_caption("%s", page);
+        } else {
+            muse_state_set_caption(s_connected ? "ASKING MUSE..." : "CONNECTING TO MUSE...");
+        }
+    }
+#endif
     if (!ensure_connected()) {
         turn_fail(muse_hatch_configured() ? "CAN'T REACH MUSE" : "MUSE NOT SET UP");
         return false;
@@ -1122,18 +1673,82 @@ static bool send_note_part(bool last)
  */
 static bool open_note(void)
 {
+    char head[MUSE_NOTE_HEAD_MAX];   /* names the node (muse_chat_priv.h) */
+    size_t head_len;
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    s_turn.native_note = muse_settings_speaker_on() && muse_settings_volume() > 0;
+#if CONFIG_MUSE_K10_CARTESIA
+    if (muse_tts_configured()) s_turn.native_note = false;
+#endif
+    ESP_LOGI(TAG, "note_diag begin ms=%u ok=%d", note_ms(), s_turn.native_note);
+    ESP_LOGI(TAG, "note: output=%s", s_turn.native_note ? "voice" : "text");
+    if (s_turn.native_note) head_len = muse_voice_note_head(head, sizeof(head), muse_chat_node_id());
+    else
+#endif
+        head_len = muse_note_head(head, sizeof(head), muse_chat_node_id());
+    if (!head_len) {
+        return false;
+    }
     s_turn.chat_id = open_stream(K_CHAT, "POST", "/chat/stream", "application/json", nullptr, nullptr, false);
     if (!s_turn.chat_id) {
         return false;
     }
-    s_turn.body_sent = sizeof(MUSE_HATCH_NOTE_HEAD) - 1;
-    if (!send_body(s_turn.chat_id, reinterpret_cast<const uint8_t *>(MUSE_HATCH_NOTE_HEAD), sizeof(MUSE_HATCH_NOTE_HEAD) - 1, false)) {
+    s_turn.body_sent = head_len;
+    if (!send_body(s_turn.chat_id, reinterpret_cast<const uint8_t *>(head), head_len, false)) {
         return false;
     }
     muse_hatch_wav_header(s_turn.note, MIC_RATE);
     s_turn.note_len = MUSE_HATCH_WAV_HEADER;
     return true;
 }
+
+#if CONFIG_MUSE_PHOTO_NOTES
+/*
+ * Ends the note's request with its photo, an image item after the audio
+ * (the audio's last part has gone without the tail). The pieces come straight
+ * from the photo and the constant framing, never through s_turn.chunk. A press
+ * or cancel during the upload (the generation moves) resets the request
+ * before its last piece, so Muse never gets the note, as for a cancel while
+ * recording, and the press doesn't wait for the rest. False only if a send
+ * failed.
+ */
+static bool send_note_photo(void)
+{
+    char *photo = s_turn.photo;
+    size_t len = s_turn.photo_len;
+    s_turn.photo = nullptr;
+    bool cancelled = s_gen.load() != s_turn.gen;
+    bool ok = cancelled || send_body(s_turn.chat_id, reinterpret_cast<const uint8_t *>(MUSE_CHAT_PHOTO_HEAD),
+                                     sizeof(MUSE_CHAT_PHOTO_HEAD) - 1, false);
+    for (size_t off = 0; ok && !cancelled && off < len; off += CHAT_PART) {
+        cancelled = s_gen.load() != s_turn.gen;
+        size_t n = len - off < CHAT_PART ? len - off : CHAT_PART;
+        ok = cancelled || send_body(s_turn.chat_id, reinterpret_cast<const uint8_t *>(photo) + off, n, false);
+    }
+    free(photo);   /* nothing keeps the photo past its upload */
+    cancelled = cancelled || s_gen.load() != s_turn.gen;
+    if (ok && cancelled) {
+        ESP_LOGI(TAG, "photo upload cancelled");
+        turn_finish();   /* resets the half-sent request */
+        return true;
+    }
+    s_turn.body_sent += sizeof(MUSE_CHAT_PHOTO_HEAD) - 1 + len + sizeof(MUSE_CHAT_PHOTO_TAIL) - 1;
+    return ok && send_body(s_turn.chat_id, reinterpret_cast<const uint8_t *>(MUSE_CHAT_PHOTO_TAIL),
+                           sizeof(MUSE_CHAT_PHOTO_TAIL) - 1, true);
+}
+
+/* Keeps a photo for the voice note its press is recording, until the end goes up; else drops it. */
+static void photo_attach(char *photo, size_t len, uint32_t gen)
+{
+    if (gen != s_gen.load() || gen != s_turn.gen || s_turn.text || s_turn.phase != P_LISTEN || s_turn.photo) {
+        ESP_LOGW(TAG, "photo dropped: no voice note to go with");
+        free(photo);
+        return;
+    }
+    s_turn.photo = photo;
+    s_turn.photo_len = len;
+}
+#endif
 
 /* Moves the mic into the note request; on release, sends the rest and waits for the reply. */
 static bool record_note(void)
@@ -1161,9 +1776,25 @@ static bool record_note(void)
         turn_fail("DIDN'T CATCH THAT");   /* resets the half-sent request */
         return true;
     }
+#if CONFIG_MUSE_PHOTO_NOTES
+    if (s_turn.photo) {
+        if ((s_turn.note_len && !send_note_part(false)) || !send_note_photo()) {
+            return false;
+        }
+        if (s_turn.phase == P_IDLE) {
+            return true;   /* cancelled during the photo */
+        }
+    } else
+#endif
     if (!send_note_part(true)) {
         return false;
     }
+#if CONFIG_MUSE_RESEND_NOTES
+    s_turn.note_up = true;   /* from here Muse may have it, ack or not */
+#endif
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_LATEST_REPLY
+    s_turn.sent_note = true;
+#endif
     ESP_LOGI(TAG, "voice note: %.2fs, %u byte request", secs, (unsigned)s_turn.body_sent);
     mark(M_SENT);
     s_turn.chat_posted = true;
@@ -1174,14 +1805,23 @@ static bool record_note(void)
 
 /*
  * Posts `text` to the chat and waits for the reply. A long message goes up in
- * parts, since each frame has to fit SCRATCH.
+ * parts, since each frame has to fit SCRATCH. A spoken turn names the device
+ * (MUSE_CHAT_SPOKEN_DEVICE); a typed one doesn't.
  */
-static void send_chat(const char *text, const char *modality)
+static void send_chat(const char *text, const char *modality, bool spoken, cJSON *provided = nullptr)
 {
     s_turn.chat_posted = true;
-    cJSON *body = cJSON_CreateObject();
-    cJSON_AddStringToObject(body, "message", text);
-    cJSON_AddStringToObject(body, "output_modality", modality);
+    cJSON *body = provided ? provided : cJSON_CreateObject();
+    /* The gadget's node at the top level, never chat_context (muse_chat_priv.h). */
+    const char *node = muse_chat_node_id();
+    cJSON_AddStringToObject(body, "node_id", node ? node : "");
+    if (!provided) {
+        cJSON_AddStringToObject(body, "message", text);
+        cJSON_AddStringToObject(body, "output_modality", modality);
+    }
+    if (spoken) {
+        cJSON_AddStringToObject(body, "device", MUSE_CHAT_SPOKEN_DEVICE);
+    }
     char *json = cJSON_PrintUnformatted(body);
     cJSON_Delete(body);
     size_t len = json ? strlen(json) : 0;
@@ -1221,22 +1861,113 @@ static void post_chat(const char *text)
     }
     ESP_LOGI(TAG, "heard: \"%s\"", text);
     emit(MUSE_HATCH_EV_HEARD, text);
-    send_chat(text, "text");
+    send_chat(text, "text", true);
 }
 
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+#define CARE_SUB_WAIT_US (8 * 1000000LL)
+
+static char *s_care_wait;   /* the event held until the subscription is accepted */
+static int64_t s_care_wait_us;
+
+/* A slot being there proves only that the subscribe was sent: open_stream()
+ * returns before the service answers it (status 0, open_stream() :1013). Its
+ * events before the answer are gone, so the reply could never be bound. */
+static bool care_sub_ready(void)
+{
+    stream_t *sub = s_conn.sub_id ? find_stream(s_conn.sub_id) : nullptr;
+    return sub && sub->kind == K_SUB && sub->status >= 200 && sub->status < 300;
+}
+
+static void care_wait_forget(void)
+{
+    free(s_care_wait);
+    s_care_wait = nullptr;
+}
+
+/* Sends the held event once Muse accepted the subscription, or fails closed
+ * when it never does. Called every pass of the session loop. */
+static void care_pump(void)
+{
+    if (!s_care_wait) {
+        return;
+    }
+    if (care_sub_ready()) {
+        char *text = s_care_wait;
+        s_care_wait = nullptr;
+        ESP_LOGI(TAG, "care: subscription accepted; the event goes out in voice");
+        send_chat(text, "voice", false);
+        free(text);
+        return;
+    }
+    if (now_us() - s_care_wait_us > CARE_SUB_WAIT_US) {
+        care_wait_forget();
+        ESP_LOGW(TAG, "care: subscription not accepted in %d s", (int)(CARE_SUB_WAIT_US / 1000000));
+        turn_fail("NOT SUBSCRIBED");
+    }
+}
+
+/* A light-care turn: the sensor's message, asked for in voice, played from
+ * Muse's own audio stream. Takes `text` (malloc'd) and frees it. */
+static void care_begin(uint32_t gen, char *text)
+{
+    if (!turn_start(gen, false)) {
+        free(text);
+        return;
+    }
+    s_turn.care = true;
+    if (!care_sub_ready()) {
+        /* Nothing may go out until the subscription is accepted, so the ack and
+         * the reply can arrive; care_pump() sends it when Muse answers. */
+        s_care_wait = text;
+        s_care_wait_us = now_us();
+        ESP_LOGI(TAG, "care: waiting for the reply subscription");
+        return;
+    }
+    ESP_LOGI(TAG, "care: subscription accepted; the event goes out in voice");
+    send_chat(text, "voice", false);
+    free(text);
+}
+#endif
+
 /* A typed turn: the text goes straight to the chat. */
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+static void text_begin(const char *text, bool ui_text = false)
+{
+    if (!turn_start(0, true, ui_text, text)) {
+        return;
+    }
+    ESP_LOGI(TAG, "typed turn: %u bytes (ui=%d)", (unsigned)strlen(text), (int)ui_text);
+    send_chat(text, "text", false);
+    if (s_turn.phase == P_WAIT_REPLY) {
+        mark(M_SENT);
+        muse_hatch_console("sent", nullptr, "\"bytes\":%u", (unsigned)strlen(text));
+        if (s_turn.ui_text) {
+            muse_state_set_mode(MUSE_MODE_THINKING);
+            char page[MUSE_CAPTION_MAX];
+            if (s_sent && muse_hatch_caption_at(s_sent, 0, page, sizeof(page)) && page[0]) {
+                strlcpy(s_reply_shown, page, sizeof(s_reply_shown));
+                muse_state_set_caption("%s", page);
+            } else {
+                muse_state_set_caption("WAITING FOR MUSE...");
+            }
+        }
+    }
+}
+#else
 static void text_begin(const char *text)
 {
     if (!turn_start(0, true)) {
         return;
     }
     ESP_LOGI(TAG, "typed turn: %u bytes", (unsigned)strlen(text));
-    send_chat(text, "text");
+    send_chat(text, "text", false);
     if (s_turn.phase == P_WAIT_REPLY) {
         mark(M_SENT);
         muse_hatch_console("sent", nullptr, "\"bytes\":%u", (unsigned)strlen(text));
     }
 }
+#endif
 
 static void on_dictation_line(cJSON *line)
 {
@@ -1300,22 +2031,194 @@ static bool is_user_id(const char *id)
     return id && id[0] && (!strcmp(id, s_turn.user_ids[0]) || !strcmp(id, s_turn.user_ids[1]));
 }
 
+static bool pending_played(const char *id)
+{
+    for (int i = 0; i < s_pending.nplayed; i++) {
+        if (!strcmp(id, s_pending.played[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const char *parent_id(cJSON *payload)
+{
+    const char *parent = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "reply_to_message_id"));
+    return parent ? parent : cJSON_GetStringValue(cJSON_GetObjectItem(payload, "parent_message_id"));
+}
+
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+/*
+ * Light care: one Muse voice reply to the sensor's own event. Nothing of that
+ * reply may be captioned or spoken until something proves it answers this
+ * request, so every unproven row is held unseen and dropped at the end.
+ */
+
+static bool care_row_ours(const msg_t &m)
+{
+    return !m.held && !m.dropped;
+}
+
+/* Match the two user IDs from this turn's ACK, as in muse_chat_link. */
+static bool care_ack_id(const char *parent)
+{
+    return s_turn.acked && is_user_id(parent);
+}
+
+/* `parent` answers this request: the ack's id, or a row already proved ours. */
+static bool care_ours(const char *parent)
+{
+    if (!parent || !parent[0]) {
+        return false;
+    }
+    if (care_ack_id(parent)) {
+        return true;
+    }
+    int i = find_msg(parent);
+    return i >= 0 && care_row_ours(s_turn.msgs[i]);
+}
+
+static void care_user_event(const char *id, const char *chat)
+{
+    if (s_turn.care_user[0] && (!id || strcmp(s_turn.care_user, id))) {
+        s_turn.care_window_closed = true;
+    }
+    if (!id || !id[0] || strlen(id) >= sizeof(s_turn.care_user) || strlen(chat) >= sizeof(s_turn.care_user_chat)) {
+        s_turn.care_window_closed = true;
+        return;
+    }
+    strlcpy(s_turn.care_user, id, sizeof(s_turn.care_user));
+    strlcpy(s_turn.care_user_chat, chat, sizeof(s_turn.care_user_chat));
+    ESP_LOGI(TAG, "care: user event %s", s_turn.care_window_closed ? "closed" :
+             !s_turn.acked ? "before ack" : is_user_id(id) ? "matched" : "unmatched");
+}
+
+static bool care_self_reply(const msg_t &m)
+{
+    if (!m.done || !m.care_follows_user || s_turn.care_window_closed || strcmp(m.parent, m.id) ||
+        !care_ack_id(s_turn.care_user)) return false;
+    const char *chat = s_turn.care_chat[0] ? s_turn.care_chat : s_turn.care_user_chat;
+    return (!chat[0] || !s_turn.care_user_chat[0] || !strcmp(chat, s_turn.care_user_chat)) &&
+           (!chat[0] || !m.care_reply_chat[0] || !strcmp(chat, m.care_reply_chat));
+}
+
+/* Recheck descendants too: replies can arrive before the row they answer. */
+static void care_adopt(void)
+{
+    bool changed;
+    do {
+        changed = false;
+        for (int i = 0; i < s_turn.nmsgs; i++) {
+            msg_t &m = s_turn.msgs[i];
+            if (!m.held || m.dropped || (!care_ours(m.parent) && !care_self_reply(m))) {
+                continue;
+            }
+            if (!strcmp(m.parent, m.id)) s_turn.care_window_closed = true;
+            m.held = false;
+            changed = true;
+#if CONFIG_MUSE_LATEST_REPLY
+            /* An ACK may arrive after the final row. Publish only once proven. */
+            if (s_turn.native_note && m.done && m.len && s_turn.texts) {
+                const char *text = s_turn.texts + i * TEXT_MAX;
+                muse_review_store_complete(s_turn.review, text, m.len > strlen(text));
+            }
+#endif
+            if (m.done && (m.len || s_turn.native_note) && m.tts == TTS_NONE) {
+                m.tts = TTS_QUEUED;
+            }
+            if (s_turn.native_note) ESP_LOGI(TAG, "note_diag proven ms=%u row=%d id=%u parent=%u done=%d",
+                note_ms(), i + 1, note_tag(m.id), note_tag(m.parent), m.done);
+            ESP_LOGI(TAG, "care: reply %s answers this request via %s", m.id,
+                     !strcmp(m.parent, m.id) ? "user-event+self" :
+                     !strcmp(m.parent, s_turn.user_ids[0]) ? "message_id" :
+                     !strcmp(m.parent, s_turn.user_ids[1]) ? "reply_to_message_id" : "chain");
+        }
+    } while (changed);
+}
+
+/* Rows nothing ever proved: forgotten unshown, unspoken, and counted. */
+static int care_drop_held(void)
+{
+    int dropped = 0;
+    for (int i = 0; i < s_turn.nmsgs; i++) {
+        msg_t &m = s_turn.msgs[i];
+        if (!m.held || m.dropped) {
+            continue;
+        }
+        m.dropped = true;
+        m.tts = TTS_NONE;
+        muse_chat_reject(&s_turn.rejected, m.id);
+        dropped++;
+        ESP_LOGI(TAG, "care: reply %s never proved this request's (%s parent), dropped", m.id,
+                 !m.parent[0] ? "no" : !strcmp(m.parent, m.id) ? "self" : "unmatched");
+    }
+    return dropped;
+}
+
+static bool care_any_proven(void)
+{
+    for (int i = 0; i < s_turn.nmsgs; i++) {
+        if (care_row_ours(s_turn.msgs[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
 /* The message `id` if it belongs to this turn, binding it on first sight; else -1. */
 static int bind_msg(const char *id, cJSON *payload)
 {
     if (muse_chat_is_rejected(&s_turn.rejected, id)) {
         return -1;
     }
+    const char *parent = parent_id(payload);
     int i = find_msg(id);
-    if (i >= 0 || s_turn.phase != P_WAIT_REPLY) {
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    if (native_reply()) {
+        if (!parent || !parent[0]) {
+            parent = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "parent_message_id"));
+        }
+        if (strlen(id) >= sizeof(msg_t::id) || (parent && strlen(parent) >= sizeof(msg_t::parent))) {
+            return -1;
+        }
+        if (i >= 0) {
+            msg_t &m = s_turn.msgs[i];
+            if (m.dropped) return -1;
+            if (parent && parent[0]) {
+                if (m.parent[0] && strcmp(m.parent, parent)) {
+                    return -1;  /* never reparent a foreign row */
+                }
+                if (m.held && !m.parent[0]) {
+                    strlcpy(m.parent, parent, sizeof(m.parent));
+                    if (s_turn.acked) care_adopt();
+                }
+            }
+        }
+    }
+#endif
+    if (i >= 0) {
         return i;
     }
-    const char *parent = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "reply_to_message_id"));
-    if (!parent) {
-        parent = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "parent_message_id"));
+    if (s_turn.phase != P_WAIT_REPLY) {
+        return -1;
     }
-    /* Once the ack names our message, replies to anything else are someone else's. */
-    if (parent && parent[0] && s_turn.acked && !is_user_id(parent) && find_msg(parent) < 0) {
+    if (s_turn.incoming && pending_played(id)) {
+        return -1;   /* its row, after its turn played it */
+    }
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    if (native_reply() && s_turn.acked && parent && parent[0] && !care_ours(parent) && find_msg(parent) < 0) {
+        muse_chat_reject(&s_turn.rejected, id);
+        if (s_turn.native_note) ESP_LOGI(TAG, "note_diag drop ms=%u id=%u parent=%u reason=2",
+            note_ms(), note_tag(id), note_tag(parent));
+        ESP_LOGI(TAG, "care: reply %s has foreign parent, dropped", id);
+        return -1;
+    }
+#endif
+    /* Once the ack names our message, replies to anything else are someone else's
+     * (a late turn's request includes the messages its earlier turns played). */
+    if (parent && parent[0] && s_turn.acked && !is_user_id(parent) && find_msg(parent) < 0 &&
+        !(s_turn.incoming && pending_played(parent))) {
         muse_chat_reject(&s_turn.rejected, id);
         return -1;
     }
@@ -1328,39 +2231,152 @@ static int bind_msg(const char *id, cJSON *payload)
     msg_t &m = s_turn.msgs[s_turn.nmsgs];
     m = msg_t{};
     strlcpy(m.id, id, sizeof(m.id));
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    if (native_reply()) {
+        if (parent && parent[0]) {
+            strlcpy(m.parent, parent, sizeof(m.parent));
+        }
+        m.held = true;
+        int index = s_turn.nmsgs++;
+        if (s_turn.acked) care_adopt();
+        if (m.held) ESP_LOGI(TAG, "care: reply %s held pending correlation", id);
+        return index;
+    }
+#endif
     return s_turn.nmsgs++;
 }
 
-static void append_text(msg_t &m, const char *text)
+/* The first n bytes of s without a UTF-8 character cut short at their end. */
+static size_t whole_chars(const char *s, size_t n)
 {
-    size_t add = strlen(text);
+    size_t lead = n;
+    while (lead && n - lead < 3 && ((unsigned char)s[lead - 1] & 0xc0) == 0x80) {
+        lead--;
+    }
+    if (!lead) {
+        return n;
+    }
+    unsigned char c = (unsigned char)s[lead - 1];
+    size_t need = c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : c >= 0xc0 ? 2 : 1;
+    return c >= 0xc0 && n - (lead - 1) < need ? lead - 1 : n;
+}
+
+static void append_visible(msg_t &m, const char *text, size_t add)
+{
     if (s_turn.texts) {
         char *full = s_turn.texts + (&m - s_turn.msgs) * TEXT_MAX;
         if (!m.len) {
             full[0] = '\0';
         }
-        strlcat(full, text, TEXT_MAX);
+        /* What fits, ending on a whole character (a cut one shows as a box).
+         * Once some is left out nothing more is added, or the rest of the
+         * reply would join on after the gap. */
+        size_t used = strlen(full);
+        if (used == m.len) {
+            size_t take = add < TEXT_MAX - 1 - used ? add : TEXT_MAX - 1 - used;
+            memcpy(full + used, text, take);
+            full[take < add ? whole_chars(full, used + take) : used + take] = '\0';
+        }
     }
     m.len += add;
     size_t have = strlen(m.tail);
     if (add >= sizeof(m.tail) - 1) {
-        strlcpy(m.tail, text + add - (sizeof(m.tail) - 1), sizeof(m.tail));
+        memcpy(m.tail, text + add - (sizeof(m.tail) - 1), sizeof(m.tail) - 1);
+        m.tail[sizeof(m.tail) - 1] = 0;
         return;
     }
     if (have + add >= sizeof(m.tail)) {
         size_t drop = have + add - (sizeof(m.tail) - 1);
         memmove(m.tail, m.tail + drop, have - drop + 1);
     }
-    strlcat(m.tail, text, sizeof(m.tail));
+    have = strlen(m.tail);
+    memcpy(m.tail + have, text, add);
+    m.tail[have + add] = 0;
 }
+
+static constexpr char widget_open[] = "[[hatch_widget:";
+
+/* Only visible spans enter the caption buffer, its fallback tail and its timing. */
+static void append_text(msg_t &m, const char *p)
+{
+    while (*p) {
+        if (m.inside_marker) {
+            bool end = m.closing_bracket && *p == ']';
+            m.closing_bracket = *p++ == ']';
+            if (end) m.inside_marker = m.closing_bracket = false;
+        } else if (*p == widget_open[m.marker_prefix]) {
+            p++;
+            if (++m.marker_prefix == sizeof(widget_open) - 1) {
+                m.marker_prefix = 0;
+                m.inside_marker = true;
+            }
+        } else if (m.marker_prefix) {
+            /* In "[[[", the last two brackets can still open a marker. */
+            if (m.marker_prefix == 2 && *p == '[') {
+                append_visible(m, widget_open, 1);
+                p++;
+            } else {
+                append_visible(m, widget_open, m.marker_prefix);
+                m.marker_prefix = 0;
+            }
+        } else {
+            size_t n = strcspn(p, "[");
+            append_visible(m, p, n);
+            p += n;
+        }
+    }
+}
+
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
+static void remove_widget_marker(char *text)
+{
+    static const char marker[] = "[[hatch_widget:";
+    char *start;
+    while ((start = strstr(text, marker))) {
+        char *end = strstr(start + sizeof(marker) - 1, "]]");
+        if (end) {
+            memmove(start, end + 2, strlen(end + 2) + 1);
+        } else {
+            *start = '\0';
+        }
+    }
+    size_t n = strlen(text);
+    while (n && (text[n - 1] == ' ' || text[n - 1] == '\t' || text[n - 1] == '\r' || text[n - 1] == '\n')) {
+        text[--n] = '\0';
+    }
+}
+
+#endif
 
 /*
  * Shows a reply that hasn't started speaking: its opening lines, which the
  * speech starts with, so they can be read while the audio is on its way.
  * The spoken captions carry on from there.
  */
+/* A row may be captioned and spoken: a care row only once something proved it ours. */
+static bool speakable(const msg_t &m)
+{
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    return !m.held && !m.dropped;
+#else
+    (void)m;
+    return true;
+#endif
+}
+
+/* Native replies stay attached to the request that proved ownership. */
+static bool care_active(void)
+{
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    return native_reply();
+#else
+    return false;
+#endif
+}
+
 static void show_reply_start(const msg_t &m)
 {
+    if (!m.len || !speakable(m)) return;
     char line[EV_TEXT];
     if (s_turn.texts) {
         if (!muse_hatch_caption_at(s_turn.texts + (&m - s_turn.msgs) * TEXT_MAX, 0, line, sizeof(line))) {
@@ -1375,32 +2391,112 @@ static void show_reply_start(const msg_t &m)
     }
 }
 
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+/* Updates the on-screen reply page for a WG1200 touchscreen text turn. */
+static void show_ui_reply_page(void)
+{
+    if (!s_turn.ui_text) {
+        return;
+    }
+    char page[MUSE_CAPTION_MAX];
+    if (muse_hatch_turn_caption(s_turn.pcm_out, page, sizeof(page)) && page[0]) {
+        if (muse_state_mode(nullptr) != MUSE_MODE_SPEAKING) {
+            muse_state_set_mode(MUSE_MODE_SPEAKING);
+        }
+        if (strcmp(page, s_reply_shown) != 0) {
+            strlcpy(s_reply_shown, page, sizeof(s_reply_shown));
+            muse_state_set_caption("%s", page);
+        }
+    }
+}
+#endif
+
 static void message_done(int i, const char *final_text)
 {
     msg_t &m = s_turn.msgs[i];
     if (m.done) {
         return;
     }
+    if (!s_turn.text && !m.len && !m.marker_prefix && !m.inside_marker && final_text && *final_text) {
+        append_text(m, final_text);
+    }
+    if (m.marker_prefix) {
+        append_visible(m, widget_open, m.marker_prefix);
+        m.marker_prefix = 0;
+    }
     m.done = true;
     mark(M_DONE);
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
+    /* Keep complete final text, rather than the 1 KB automatic-caption copy.
+     * turn_detach()'s own "working on it" notice isn't an answer: keep the last one. */
+    const char *review = final_text && final_text[0] ? final_text
+        : m.len && s_turn.texts ? s_turn.texts + i * TEXT_MAX : nullptr;
+    bool review_truncated = !(final_text && final_text[0]) && review && m.len > strlen(review);
+    if (strcmp(m.id, "local-notice")
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_LATEST_REPLY
+        && s_turn.sent_note && speakable(m)
+#endif
+    ) {
+        char *visible = nullptr;
+        if (review && strstr(review, "[[hatch_widget:")) {
+            visible = static_cast<char *>(psram_alloc(strlen(review) + 1));
+            if (visible) {
+                strlcpy(visible, review, strlen(review) + 1);
+                remove_widget_marker(visible);
+            }
+            if (visible) {
+                review = visible;
+            } else {
+                review = m.len && s_turn.texts ? s_turn.texts + i * TEXT_MAX : nullptr;
+                review_truncated = true;
+            }
+        }
+        muse_review_store_complete(s_turn.review, review,
+            review_truncated);
+        free(visible);
+    }
+#endif
     if (s_turn.text) {
         /* The whole text if the pieces didn't add up to it (a line skipped, say): the reader uses it instead. */
-        size_t n = m.len;
-        if (final_text && final_text[0] && strlen(final_text) != m.len) {
+        size_t n = m.console_bytes;
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+        if (s_turn.ui_text && !m.len && final_text && final_text[0]) {
+            append_text(m, final_text);
+            n = strlen(final_text);
+            muse_hatch_console("final", final_text, "\"msg\":%d", i);
+        } else
+#endif
+        if (final_text && final_text[0] && strlen(final_text) != n) {
             n = strlen(final_text);
             muse_hatch_console("final", final_text, "\"msg\":%d", i);
         }
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+        if (s_turn.ui_text && m.len && m.tts == TTS_NONE) {
+            m.tts = TTS_QUEUED;
+            show_ui_reply_page();
+        }
+#endif
         muse_hatch_console("message_done", nullptr, "\"msg\":%d,\"bytes\":%u", i, (unsigned)n);
         ESP_LOGI(TAG, "message %s done (%u chars)", m.id, (unsigned)n);
         return;
     }
-    if (!m.len && final_text && final_text[0]) {
-        append_text(m, final_text);
-    }
-    if (m.len && m.tts == TTS_NONE) {
+    bool has_content = m.len != 0;
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    has_content |= s_turn.native_note && strcmp(m.id, "local-notice") != 0;
+#endif
+    if (has_content && m.tts == TTS_NONE && speakable(m)) {
         m.tts = TTS_QUEUED;
     }
     ESP_LOGI(TAG, "message %s done (%u chars)", m.id, (unsigned)m.len);
+}
+
+/* A piece of message i's text, shown. */
+static void add_reply_text(int i, const char *text)
+{
+    msg_t &m = s_turn.msgs[i];
+    mark(M_TEXT);
+    append_text(m, text);
+    show_reply_start(m);   /* ignored once the speech starts */
 }
 
 static const char *msg_id(cJSON *payload, cJSON *event)
@@ -1415,40 +2511,404 @@ static const char *msg_id(cJSON *payload, cJSON *event)
     return id && id[0] ? id : nullptr;
 }
 
+/* True for Muse's status events, updating *busy when they say. */
+static bool agent_status(const char *event, cJSON *payload, bool *busy)
+{
+    if (strcmp(event, "agent.status") && strcmp(event, "task.status")) {
+        return false;
+    }
+    const char *code = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "activity_code"));
+    const char *status = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "status"));
+    if (code) {
+        *busy = code[0] && strcmp(code, "online") && strcmp(code, "idle");
+    } else if (status) {
+        *busy = status[0] && strcmp(status, "completed") && strcmp(status, "failed");
+    }
+    return true;
+}
+
+static void pending_clear(void)
+{
+    s_pending.active = false;
+    cJSON_Delete(s_pending.replies);
+    s_pending.replies = nullptr;
+    s_incoming = false;
+}
+
+/* A row of the request already held (sent again, updated). */
+static bool pending_held(const char *id)
+{
+    cJSON *row;
+    cJSON_ArrayForEach(row, s_pending.replies) {
+        if (!strcmp(id, msg_id(row, nullptr) ?: "")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* A transcript block that is reply text: not commentary, which isn't shown. */
+static bool reply_block(cJSON *block)
+{
+    const char *type = cJSON_GetStringValue(cJSON_GetObjectItem(block, "type"));
+    const char *text = cJSON_GetStringValue(cJSON_GetObjectItem(block, "text"));
+    const char *to = cJSON_GetStringValue(cJSON_GetObjectItem(block, "recipient"));
+    return type && !strcmp(type, "text") && text && text[0] && !(to && !strcasecmp(to, "commentary"));
+}
+
+/* The transcript's assistant message with this id, even one with no reply text,
+ * so another message isn't read in its place. Only when its messages carry no
+ * ids: the last one with reply text. */
+static cJSON *reply_row(cJSON *rows, const char *id)
+{
+    cJSON *row, *block, *last = nullptr;
+    bool ids = false;
+    cJSON_ArrayForEach(row, rows) {
+        const char *role = cJSON_GetStringValue(cJSON_GetObjectItem(row, "role"));
+        if (!role || strcmp(role, "assistant")) continue;
+        const char *own = cJSON_GetStringValue(cJSON_GetObjectItem(row, "id"));
+        if (own && own[0]) {
+            ids = true;
+            if (!strncmp(own, "assistant-msg-", 14)) own += 14;
+            if (id && !strcmp(own, id)) return row;
+        }
+        bool text = false;
+        cJSON_ArrayForEach(block, cJSON_GetObjectItem(row, "content")) {
+            text = text || reply_block(block);
+        }
+        if (text) last = row;
+    }
+    return ids ? nullptr : last;
+}
+
+/* A finished message's text. Canonical rows can carry only a transcript;
+ * collect one assistant message's text into a bounded buffer; release it with free(). */
+static const char *reply_text(cJSON *payload, const char *id, char **owned)
+{
+    *owned = nullptr;
+    const char *text = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "display_text"));
+    if (text && text[0]) return text;
+    text = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "content"));
+    if (text && text[0]) return text;
+    cJSON *rows = cJSON_GetObjectItem(cJSON_GetObjectItem(payload, "transcript"), "messages");
+    cJSON *row = cJSON_IsArray(rows) ? reply_row(rows, id) : nullptr;
+    if (!row) return nullptr;
+    cJSON *block;
+    size_t used = 0;
+    cJSON_ArrayForEach(block, cJSON_GetObjectItem(row, "content")) {
+        if (!reply_block(block)) continue;
+        text = cJSON_GetStringValue(cJSON_GetObjectItem(block, "text"));
+        if (!*owned) {
+            *owned = static_cast<char *>(psram_alloc(TEXT_MAX));
+            if (!*owned) return nullptr;
+            (*owned)[0] = '\0';
+        }
+        size_t room = TEXT_MAX - 1 - used;
+        if (used && room) {
+            (*owned)[used++] = '\n';
+            room--;
+        }
+        size_t n = whole_chars(text, strnlen(text, room));
+        memcpy(*owned + used, text, n);
+        used += n;
+        (*owned)[used] = '\0';
+        if (n < strlen(text) || used == TEXT_MAX - 1) return *owned;
+    }
+    return *owned;
+}
+
+/* With no turn running: Muse's status, and the reply of a request still waiting on it. */
+static void pending_event(const char *event, cJSON *payload, cJSON *line)
+{
+    if (!s_pending.active) {
+        return;
+    }
+    const char *parent = parent_id(payload);
+    /* The request, or one of its messages (a reply to a reply). */
+    bool ours = parent && parent[0] &&
+                (!strcmp(parent, s_pending.ids[0]) || !strcmp(parent, s_pending.ids[1]) || pending_played(parent) ||
+                 pending_held(parent));
+    bool status = !strcmp(event, "agent.status") || !strcmp(event, "task.status");
+    if (status && parent && parent[0] && !ours) {
+        return;   /* another request's status */
+    }
+    if (agent_status(event, payload, &s_pending.busy)) {
+        s_pending.status_us = now_us();
+        return;
+    }
+    if (strcmp(event, "message.assistant")) {
+        return;   /* only the finished row names the request */
+    }
+    const char *id = msg_id(payload, line);
+    /* An id too long for a turn's message couldn't be played as itself. */
+    if (!ours || !id || strlen(id) >= sizeof(msg_t::id) || pending_played(id) || pending_held(id) ||
+        cJSON_GetArraySize(s_pending.replies) >= MAX_MSGS ||
+        cJSON_IsFalse(cJSON_GetObjectItem(payload, "display_text_ready"))) {
+        return;
+    }
+    char *owned;
+    const char *text = reply_text(payload, id, &owned);
+    if (!text || !text[0]) {
+        free(owned);
+        return;
+    }
+    if (!s_pending.replies) {
+        s_pending.replies = cJSON_CreateArray();
+    }
+    /* Only what playing it needs, and no more text than a turn keeps. */
+    size_t n = whole_chars(text, strnlen(text, TEXT_MAX - 1));
+    char *kept = static_cast<char *>(psram_alloc(n + 1));
+    if (kept) {
+        memcpy(kept, text, n);
+        kept[n] = '\0';
+    }
+    cJSON *row = cJSON_CreateObject();
+    if (!kept || !row || !cJSON_AddStringToObject(row, "message_id", id) ||
+        !cJSON_AddStringToObject(row, "reply_to_message_id", parent) ||
+        !cJSON_AddStringToObject(row, "display_text", kept)) {
+        cJSON_Delete(row);
+        row = nullptr;
+    }
+    free(kept);
+    free(owned);
+    if (row && cJSON_AddItemToArray(s_pending.replies, row)) {
+        ESP_LOGI(TAG, "the reply to a request that outlived its turn has come: holding it for the voice task");
+        s_incoming = true;
+    } else {
+        cJSON_Delete(row);
+    }
+}
+
+/*
+ * Remembers the request that just ended its turn, and what it played, to
+ * announce the rest. Again after one of its late turns: the same request,
+ * still timed from the first, and what played before stays played (the
+ * latest MAX_MSGS).
+ */
+static void pending_arm(void)
+{
+    bool same = s_turn.incoming && !memcmp(s_pending.ids, s_turn.user_ids, sizeof(s_pending.ids));
+    if (!same) {
+        memcpy(s_pending.ids, s_turn.user_ids, sizeof(s_pending.ids));
+        s_pending.nplayed = 0;
+        s_pending.armed_us = now_us();
+    }
+    for (int i = 0; i < s_turn.nmsgs; i++) {
+        if (pending_played(s_turn.msgs[i].id)) {
+            continue;
+        }
+        if (s_pending.nplayed == MAX_MSGS) {
+            memmove(s_pending.played[0], s_pending.played[1], sizeof(s_pending.played[0]) * (MAX_MSGS - 1));
+            s_pending.nplayed--;
+        }
+        strlcpy(s_pending.played[s_pending.nplayed++], s_turn.msgs[i].id, sizeof(s_pending.played[0]));
+    }
+    s_pending.active = s_pending.ids[0][0] || s_pending.ids[1][0];
+    s_pending.busy = s_turn.agent_busy;
+    s_pending.status_us = now_us();
+}
+
+/*
+ * Forgets the request once Muse has stopped working on it for a while, unless
+ * a row is held that the voice task hasn't taken yet (resting), and in any
+ * case PENDING_US after it was armed.
+ */
+static void pending_expire(int64_t t)
+{
+    bool idle = !s_pending.busy && !s_pending.replies && t - s_pending.status_us > PENDING_IDLE_US;
+    if (s_pending.active && (idle || t - s_pending.armed_us > PENDING_US)) {
+        ESP_LOGI(TAG, "no longer waiting for a late reply");
+        pending_clear();
+    }
+}
+
+/*
+ * The reply is slow (a long answer, a document): rather than wait on it, say
+ * so as a message of the turn, which ends once that's said, and remember the
+ * request. If the reply comes first, it follows the notice as usual.
+ */
+static void turn_detach(void)
+{
+    if (s_turn.nmsgs == MAX_MSGS) {
+        return;
+    }
+    ESP_LOGI(TAG, "no reply after %d s: telling the user, and waiting in the background", (int)(DETACH_US / 1000000));
+    char notice[128];
+    strlcpy(notice, "Muse is working on it. I'll tell you when it's done.", sizeof(notice));
+    int i = s_turn.nmsgs++;
+    s_turn.msgs[i] = msg_t{};
+    strlcpy(s_turn.msgs[i].id, "local-notice", sizeof(s_turn.msgs[i].id));
+    s_turn.detached = true;
+    s_turn.last_event_us = s_turn.last_content_us = now_us();
+    add_reply_text(i, notice);
+    message_done(i, nullptr);
+}
+
+static void on_message(const char *event, cJSON *payload, cJSON *line);
+
+/* The voice task is idle and ready for the held rows: a turn of their own, that nobody pressed for. */
+static void incoming_play(uint32_t gen)
+{
+    pending_expire(now_us());   /* held through a disconnect or a long rest: maybe too late now */
+    cJSON *replies = s_pending.replies;
+    s_pending.replies = nullptr;
+    s_incoming = false;   /* all of them play here */
+    if (!turn_start(gen, false)) {
+        cJSON_Delete(replies);   /* the reply stays in the app */
+        return;
+    }
+    memcpy(s_turn.user_ids, s_pending.ids, sizeof(s_turn.user_ids));
+    s_turn.phase = P_WAIT_REPLY;
+    s_turn.chat_posted = s_turn.acked = s_turn.incoming = true;
+    s_turn.agent_busy = s_pending.busy;
+    s_turn.chat_us = s_turn.last_event_us = now_us();
+    s_pending.active = false;   /* delivered; the turn arms it again if Muse is still working */
+    /* Each row was matched to its request when held, which may be an earlier one
+     * than s_pending's now (a press came first): bind it under that request. */
+    cJSON *row;
+    cJSON_ArrayForEach(row, replies) {
+        const char *parent = parent_id(row);
+        strlcpy(s_turn.user_ids[1], parent ? parent : "", sizeof(s_turn.user_ids[1]));
+        on_message("message.assistant", row, nullptr);
+    }
+    memcpy(s_turn.user_ids, s_pending.ids, sizeof(s_turn.user_ids));
+    cJSON_Delete(replies);
+    if (!s_turn.nmsgs) {
+        turn_fail("");   /* forgotten meanwhile: end the voice task's wait quietly */
+    }
+}
+
+/* Persisted user rows can trail live deltas; neither stream may suppress the other. */
+static int64_t &event_cursor(const char *event)
+{
+    if (!strcmp(event, "message.user")) return s_last_user_seq;
+    if (!strcmp(event, "message.assistant")) return s_last_row_seq;
+    return s_last_seq;
+}
+
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+/* Observe before deduplication and phase gates, including 45 s after finish.
+ * kind: 1 user, 2 start, 3 done, 4 assistant row, 5 first append. */
+static void note_event(cJSON *line)
+{
+    if (!s_turn.native_note || s_turn.note_events >= 96) return;
+    bool late = s_turn.phase == P_IDLE;
+    if (late && (!s_turn.note_finished_us || now_us() - s_turn.note_finished_us > 45000000LL)) return;
+    const char *name = cJSON_GetStringValue(cJSON_GetObjectItem(line, "event")) ?: "";
+    cJSON *data = cJSON_GetObjectItem(line, "payload");
+    const char *id = msg_id(data, line);
+    int kind = !strcmp(name, "message.user") ? 1 : !strcmp(name, "delta.message_start") ? 2 :
+               !strcmp(name, "delta.message_done") ? 3 : !strcmp(name, "message.assistant") ? 4 :
+               !strcmp(name, "delta.text_append") && !late && id && find_msg(id) < 0 ? 5 : 0;
+    if (!kind) return;
+    ++s_turn.note_events;
+    const char *parent = parent_id(data);
+    if (!parent || !parent[0]) parent = cJSON_GetStringValue(cJSON_GetObjectItem(data, "parent_message_id"));
+    const char *chat = cJSON_GetStringValue(cJSON_GetObjectItem(data, "session_id")) ?:
+                       cJSON_GetStringValue(cJSON_GetObjectItem(line, "session_id"));
+    cJSON *seq = cJSON_GetObjectItem(line, "seq");
+    int64_t n = cJSON_IsNumber(seq) ? (int64_t)seq->valuedouble : 0;
+    ESP_LOGI(TAG, "note_diag %s ms=%u kind=%d id=%u parent=%u session=%u seq=%lld last=%lld wait=%d ack=%d posted=%d user=%d matched=%d self=%d reason=%d",
+             late ? "late" : "event", note_ms(), kind, note_tag(id), note_tag(parent), note_tag(chat),
+             (long long)n, (long long)event_cursor(name), s_turn.phase == P_WAIT_REPLY, s_turn.acked,
+             s_turn.chat_posted, !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(data, "role")) ?: "", "user"),
+             care_ours(parent), id && parent && !strcmp(id, parent), (int)s_turn.care_window_closed);
+}
+#endif
+
 static void on_event(cJSON *line)
 {
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    note_event(line);
+    if (native_reply() && s_turn.phase != P_IDLE) {
+        const char *name = cJSON_GetStringValue(cJSON_GetObjectItem(line, "event")) ?: "";
+        cJSON *data = cJSON_GetObjectItem(line, "payload");
+        const char *role = cJSON_GetStringValue(cJSON_GetObjectItem(data, "role")) ?: "";
+        const char *kind = !strcmp(name, "message.user") ? "user" :
+                           !strcmp(name, "delta.message_start") ? "start" :
+                           !strcmp(name, "delta.message_done") ? "done" :
+                           !strcmp(name, "message.assistant") ? "assistant" : nullptr;
+        const bool user = !strcmp(role, "user") || !strcmp(name, "message.user");
+        const bool event_type = !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(line, "type")) ?: "", "event");
+        cJSON *number = cJSON_GetObjectItem(line, "seq");
+        int64_t n = cJSON_IsNumber(number) ? (int64_t)number->valuedouble : 0;
+        int64_t last = event_cursor(name);
+        if (user) s_turn.care_user_seen++;
+        if (event_type && n > 0 && n <= last) s_turn.care_seq_drops++;
+        if (!kind && !user) s_turn.care_other++;
+        if ((kind || user || s_turn.care_other <= 4) && (user || s_turn.care_trace_count < 20)) {
+            s_turn.care_trace_count++;
+            const char *id = msg_id(data, line);
+            ESP_LOGI(TAG, "care: trace %s roleUser=%d typeOK=%d seq=%lld last=%lld posted=%d wait=%d ack=%d id=%s",
+                     kind ?: "other", user, event_type, (long long)n, (long long)last, s_turn.chat_posted,
+                     s_turn.phase == P_WAIT_REPLY, s_turn.acked, !id ? "missing" : !s_turn.acked ? "early" :
+                     is_user_id(id) ? "matched" : "other");
+        }
+    }
+#endif
     if (strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(line, "type")) ?: "", "event") != 0) {
         return;   /* the subscription ack */
     }
+    const char *event = cJSON_GetStringValue(cJSON_GetObjectItem(line, "event")) ?: "";
     cJSON *seq = cJSON_GetObjectItem(line, "seq");
     if (cJSON_IsNumber(seq)) {
+        int64_t &last = event_cursor(event);
         int64_t v = (int64_t)seq->valuedouble;
-        if (v > 0 && v <= s_last_seq) {
+        if (v > 0 && v <= last) {
             return;
         }
-        s_last_seq = v > s_last_seq ? v : s_last_seq;
+        last = v > last ? v : last;
+    }
+    cJSON *payload = cJSON_GetObjectItem(line, "payload");
+    if (!strcmp(event, "widget.state_updated")) {
+        muse_options_receive(payload);
+        return;
+    }
+    if (!strcmp(event, "message.assistant") || !strcmp(event, "delta.message_done")) {
+        const char *id = msg_id(payload, line);
+        int i = s_turn.phase == P_WAIT_REPLY && id ? find_msg(id) : -1;
+        /* Done events can carry widgets without repeating the streamed text. */
+        const char *text = i >= 0 && s_turn.msgs[i].len && s_turn.texts ? s_turn.texts + i * TEXT_MAX : nullptr;
+        if (muse_options_receive_message(payload, id, text) && s_turn.text) {
+            /* Serial diagnostics expose only widget data, never credentials. */
+            char *widgets = cJSON_PrintUnformatted(cJSON_GetObjectItem(payload, "widgets"));
+            if (widgets) {
+                muse_hatch_console("options", widgets, nullptr);
+                cJSON_free(widgets);
+            }
+        }
+    }
+    if (s_turn.phase == P_IDLE) {
+        pending_event(event, payload, line);
+        return;
     }
     if (s_turn.phase != P_WAIT_REPLY) {
         return;
     }
-    const char *event = cJSON_GetStringValue(cJSON_GetObjectItem(line, "event")) ?: "";
-    cJSON *payload = cJSON_GetObjectItem(line, "payload");
-
-    if (!strcmp(event, "agent.status") || !strcmp(event, "task.status")) {
-        const char *code = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "activity_code"));
-        const char *status = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "status"));
-        bool was = s_turn.agent_busy;
-        if (code) {
-            s_turn.agent_busy = code[0] && strcmp(code, "online") && strcmp(code, "idle");
-        } else if (status) {
-            s_turn.agent_busy = status[0] && strcmp(status, "completed") && strcmp(status, "failed");
-        }
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    if (native_reply() && s_turn.chat_posted && !strcmp(event, "message.user")) {
+        const char *chat = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "session_id")) ?:
+                           cJSON_GetStringValue(cJSON_GetObjectItem(line, "session_id")) ?: "";
+        care_user_event(msg_id(payload, line), chat);
+        return;
+    }
+#endif
+    bool was = s_turn.agent_busy;
+    if (agent_status(event, payload, &s_turn.agent_busy)) {
         if (s_turn.text && s_turn.agent_busy != was) {
             muse_hatch_console("busy", nullptr, "\"on\":%s", s_turn.agent_busy ? "true" : "false");
         }
-        s_turn.last_event_us = now_us();
+        if (!s_turn.detached) {   /* told and done: a stream of status mustn't keep it open */
+            s_turn.last_event_us = now_us();
+        }
         return;
     }
+    on_message(event, payload, line);
+}
+
+/* A message event of the turn's reply, from the subscription or held (incoming_play). */
+static void on_message(const char *event, cJSON *payload, cJSON *line)
+{
     bool start = !strcmp(event, "delta.message_start");
     bool append = !strcmp(event, "delta.text_append");
     bool done = !strcmp(event, "delta.message_done");
@@ -1457,31 +2917,68 @@ static void on_event(cJSON *line)
         return;
     }
     const char *id = msg_id(payload, line);
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    const char *chat = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "session_id")) ?:
+                       cJSON_GetStringValue(cJSON_GetObjectItem(line, "session_id")) ?: "";
+    if (native_reply() && (!s_turn.chat_posted || strlen(chat) >= sizeof(s_turn.care_chat) ||
+        (s_turn.care_chat[0] && chat[0] && strcmp(s_turn.care_chat, chat)) ||
+        !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(payload, "role")) ?: "", "user"))) return;
+    const bool first_start = native_reply() && start && id && find_msg(id) < 0;
+#endif
+    /* A late turn missed the start of anything that was already streaming: it takes that from its finished row. */
+    if (s_turn.incoming && (append || done) && id && find_msg(id) < 0) {
+        return;
+    }
     int i = id ? bind_msg(id, payload) : -1;
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    if (s_turn.native_note && !append && s_turn.note_events < 96) {
+        ESP_LOGI(TAG, "note_diag bind ms=%u id=%u row=%d held=%d done=%d", note_ms(),
+                 note_tag(id), i + 1, i >= 0 && s_turn.msgs[i].held, i >= 0 && s_turn.msgs[i].done);
+    }
+#endif
     if (i < 0) {
         return;
     }
     s_turn.last_event_us = s_turn.last_content_us = now_us();
     msg_t &m = s_turn.msgs[i];
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    if (native_reply()) {
+        if (first_start && s_turn.care_user[0]) m.care_follows_user = true;
+        if (chat[0]) {
+            if (m.care_reply_chat[0] && strcmp(chat, m.care_reply_chat)) {
+                m.care_follows_user = false;
+                return;
+            }
+            strlcpy(m.care_reply_chat, chat, sizeof(m.care_reply_chat));
+        }
+    }
+#endif
     if (append) {
         const char *text = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "text"));
         if (text && text[0] && s_turn.text) {
             mark(M_TEXT);
-            m.len += strlen(text);
-            muse_hatch_console("text", text, "\"msg\":%d", i);
-        } else if (text && text[0]) {
-            mark(M_TEXT);
+            /* Retain typed text too: a later widget may need its question. */
             append_text(m, text);
-            show_reply_start(m);   /* ignored once the speech starts */
+            m.console_bytes += strlen(text);
+            muse_hatch_console("text", text, "\"msg\":%d", i);
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+            if (s_turn.ui_text) {
+                show_ui_reply_page();
+            }
+#endif
+        } else if (text && text[0]) {
+            add_reply_text(i, text);
         }
     } else if (done || full) {
-        const char *text = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "display_text"));
-        if (!text) {
-            text = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "content"));
-        }
         cJSON *ready = cJSON_GetObjectItem(payload, "display_text_ready");
         if (done || !cJSON_IsFalse(ready)) {
+            char *owned;
+            const char *text = reply_text(payload, id, &owned);
             message_done(i, text);
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+            if (native_reply() && m.held && s_turn.acked) care_adopt();
+#endif
+            free(owned);
         }
     }
 }
@@ -1495,6 +2992,9 @@ static void on_chat_ack(stream_t *s)
     const char *keys[] = { "message_id", "reply_to_message_id" };
     for (int k = 0; k < 2; k++) {
         const char *id = cJSON_GetStringValue(cJSON_GetObjectItem(obj, keys[k]));
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+        if (native_reply() && id && strlen(id) >= sizeof(s_turn.user_ids[k])) continue;
+#endif
         if (id) {
             strlcpy(s_turn.user_ids[k], id, sizeof(s_turn.user_ids[k]));
         }
@@ -1502,47 +3002,270 @@ static void on_chat_ack(stream_t *s)
     s_turn.acked = true;
     mark(M_ACK);
     ESP_LOGI(TAG, "chat/stream ack: user message %s", s_turn.user_ids[0]);
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    if (native_reply()) {
+        const char *chat = cJSON_GetStringValue(cJSON_GetObjectItem(obj, "session_id"));
+        if (chat && strlen(chat) >= sizeof(s_turn.care_chat)) s_turn.care_window_closed = true;
+        else if (chat) strlcpy(s_turn.care_chat, chat, sizeof(s_turn.care_chat));
+        if (s_turn.native_note) ESP_LOGI(TAG, "note_diag ack ms=%u id=%u alt=%u session=%u",
+            note_ms(), note_tag(s_turn.user_ids[0]), note_tag(s_turn.user_ids[1]), note_tag(s_turn.care_chat));
+        ESP_LOGI(TAG, "care: ack secondary ID %s", s_turn.user_ids[1][0] ? "present" : "absent");
+        care_adopt();
+    }
+#endif
     cJSON_Delete(root);
+    if (s_option_sending) {
+        if (!s_turn.user_ids[0][0]) {
+            muse_options_result(s_option_send->generation, MUSE_OPTIONS_UNCERTAIN, false,
+                                "No acknowledgement. Check the Muse app.");
+            s_option_sending = false;
+            return;
+        }
+        s_option_sending = false;
+        *s_option_save = *s_option_send;
+        muse_options_result(s_option_save->generation, MUSE_OPTIONS_SELECTED, false, "Answer sent. Saving selection...");
+        char mutation[40];
+        uint32_t a = esp_random(), b = esp_random(), c = esp_random(), d = esp_random();
+        snprintf(mutation, sizeof(mutation), "%08lx-%04lx-4%03lx-8%03lx-%04lx%08lx",
+                 (unsigned long)a, (unsigned long)(b >> 16), (unsigned long)(b & 0xfff),
+                 (unsigned long)(c & 0xfff), (unsigned long)(c >> 16), (unsigned long)d);
+        cJSON *body = muse_options_state_body(s_option_save, mutation);
+        char *json = body ? cJSON_PrintUnformatted(body) : nullptr;
+        cJSON_Delete(body);
+        bool sent = json && open_stream(K_OPTION_STATE, "POST", "/widgets/state", "application/json",
+                                         "application/json", json, true);
+        cJSON_free(json);
+        s_option_state_us = now_us();
+        if (!sent) muse_options_result(s_option_save->generation, MUSE_OPTIONS_SELECTED, false,
+                                       "Answer sent. Selection could not be saved.");
+    }
     emit(MUSE_HATCH_EV_SENT, nullptr);
 }
 
 /* ---- Turn: speech ---- */
 
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+static bool has_reply_text(void)
+{
+    for (int i = 0; i < s_turn.nmsgs; i++) {
+        if (s_turn.msgs[i].len > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+/* The reply's audio path, message id percent-encoded as the VM's API wants it. */
+static bool care_tts_path(char *out, size_t cap, const char *id, bool older)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    int n = snprintf(out, cap, "%s?message_id=", older ? "/voice/tts-stream" : "/api/voice/tts-stream");
+    if (n < 0 || (size_t)n >= cap) {
+        return false;
+    }
+    for (const unsigned char *p = (const unsigned char *)id; *p; p++) {
+        const bool plain = (*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+                           (*p >= '0' && *p <= '9') || *p == '-' || *p == '_' || *p == '.' || *p == '~';
+        if (plain) {
+            if ((size_t)n + 1 >= cap) {
+                return false;
+            }
+            out[n++] = (char)*p;
+        } else {
+            if ((size_t)n + 3 >= cap) {
+                return false;
+            }
+            out[n++] = '%';
+            out[n++] = hex[*p >> 4];
+            out[n++] = hex[*p & 0x0f];
+        }
+    }
+    out[n] = '\0';
+    return true;
+}
+
+/* Opens the audio stream for the reply being fetched: Muse's official path,
+ * and the older one only where tts_end sees it answer 404, once. */
+static bool care_tts_open(bool older)
+{
+    if (s_turn.native_note) ESP_LOGI(TAG, "note_diag fetch ms=%u id=%u row=%d retry=%d",
+        note_ms(), note_tag(s_turn.tts_id), s_turn.tts_msg + 1, older);
+    char path[256];
+    if (!care_tts_path(path, sizeof(path), s_turn.tts_id, older)) {
+        return false;
+    }
+    stream_t *s = find_stream(open_stream(K_TTS, "GET", path, nullptr, "audio/mpeg", nullptr, false));
+    if (!s) {
+        return false;
+    }
+    s->msg = s_turn.tts_msg;
+    return true;
+}
+
+/* A failed note stays readable. Never re-submit it to a different provider. */
+static void native_audio_failed(const char *why)
+{
+    if (!s_turn.native_note) {
+        turn_fail(why);
+        return;
+    }
+    ESP_LOGW(TAG, "note_diag drop ms=%u id=%u status=%d frames=%u", note_ms(), note_tag(s_turn.tts_id), s_turn.tts_status, (unsigned)s_turn.tts_frames);
+    ESP_LOGW(TAG, "note: %s HTTP=%d bytes=%u frames=%u", why, s_turn.tts_status,
+             (unsigned)s_turn.tts_rx, (unsigned)s_turn.tts_frames);
+    msg_t &m = s_turn.msgs[s_turn.tts_msg];
+    if (!m.len && !s_turn.tts_frames) {
+        turn_fail(why);
+        return;
+    }
+    s_turn.mp3_len = 0;
+    s_turn.mp3_ended = false;
+    m.pcm_frames = s_turn.pcm_out - m.pcm_start + MIC_RATE;
+    s_turn.silent = true;
+    show_reply_start(m);
+}
+#endif
+
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_K10_CARTESIA
+static bool tts_is_current(uint32_t generation)
+{
+    return generation == s_gen.load();
+}
+
+static void pump_tts(void)
+{
+    static_assert(MIC_RATE == MUSE_TTS_RATE, "Cartesia PCM must match voice playback");
+    size_t room = xStreamBufferSpacesAvailable(s_out) / sizeof(int16_t);
+    if (room > MINIMP3_MAX_SAMPLES_PER_FRAME) room = MINIMP3_MAX_SAMPLES_PER_FRAME;
+    auto update = muse_tts_stream_read(s_turn.speech, s_pcm16, room);
+    if (!tts_is_current(s_turn.gen)) return;
+    if (update.frames) {
+        size_t written = xStreamBufferSend(s_out, s_pcm16, update.frames * sizeof(int16_t), 0);
+        s_turn.pcm_out += written / sizeof(int16_t);
+        mark(M_AUDIO);
+    }
+    if (!update.ended) return;
+    muse_tts_stream_close(s_turn.speech);
+    s_turn.speech = nullptr;
+    msg_t &m = s_turn.msgs[s_turn.tts_msg];
+    if (update.failed || s_turn.pcm_out == m.pcm_start) {
+        /* Keep the original caption timing for the unspoken tail. */
+        s_turn.silent = true;
+        return;
+    }
+    m.pcm_end = s_turn.pcm_out;
+    m.pcm_frames = m.pcm_end - m.pcm_start;
+    m.tts = TTS_FINISHED;
+    s_turn.tts_msg = -1;
+}
+#endif
 static void start_tts(void)
 {
     if (s_turn.tts_msg >= 0) {
         return;
     }
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+    if (s_turn.ui_text && !has_reply_text() && s_sent && s_turn.chat_us > 0) {
+        /* The prompt's pages take turns until the reply starts: it's there to
+         * check what went out, not to be read at speaking pace. */
+        int64_t elapsed_us = now_us() - s_turn.chat_us;
+        int slot = elapsed_us > 0 ? (int)(elapsed_us / (SENT_PAGE_S * 1000000LL)) : 0;
+        if (slot != s_sent_slot) {
+            s_sent_slot = slot;
+            char page[MUSE_CAPTION_MAX];
+            int pages = muse_chat_caption_page(s_sent, 0, page, sizeof(page));
+            if (pages > 1 && slot % pages) {
+                muse_chat_caption_page(s_sent, slot % pages, page, sizeof(page));
+            }
+            if (page[0]) {
+                strlcpy(s_reply_shown, page, sizeof(s_reply_shown));
+                muse_state_set_caption("%s", page);
+            }
+        }
+        return;
+    }
+#endif
     for (int i = 0; i < s_turn.nmsgs; i++) {
         msg_t &m = s_turn.msgs[i];
-        if (m.tts != TTS_QUEUED) {
+        if (m.tts != TTS_QUEUED || !speakable(m)) {
             continue;
         }
-        /* The provider owns Cartesia and its PCM buffer; the session owns captions. */
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+        if (native_reply() && strcmp(m.id, "local-notice")) {
+            /* Muse's own audio for this reply: no local player, no local script. */
+            m.pcm_start = s_turn.pcm_out;
+            m.pcm_frames = 0;
+            m.tts = TTS_ACTIVE;
+            s_turn.tts_msg = i;
+            s_turn.silent = false;
+            s_turn.mp3_len = 0;
+            s_turn.mp3_ended = false;
+            s_turn.kbps = 0;
+            s_turn.down_rate = 0;
+            mp3dec_init(&s_turn.dec);
+            s_turn.tts_rx = 0;
+            s_turn.tts_frames = 0;
+            s_turn.tts_status = 0;
+            s_turn.tts_retried = false;
+            s_turn.tts_last_us = now_us();
+            strlcpy(s_turn.tts_id, m.id, sizeof(s_turn.tts_id));
+            if (!care_tts_open(false)) {
+                native_audio_failed("CAN'T REACH MUSE");
+                return;
+            }
+            ESP_LOGI(TAG, "care: reply %s is voice; fetching its audio", m.id);
+            show_reply_start(m);
+            return;
+        }
+#endif
         m.pcm_start = s_turn.pcm_out;
-        m.pcm_frames = (uint32_t)(m.len * MIC_RATE / TEXT_CHARS_PER_S);
+        /* Paced to the text kept: a reply longer than CAPTION_TEXT shows what
+         * was kept at reading pace, not stretched over the whole reply's time
+         * (the Watcher keeps the rest for review). */
+        size_t shown = s_turn.texts ? CAPTION_LEN(s_turn.texts + i * TEXT_MAX) : m.len;
+        m.pcm_frames = (uint32_t)(shown * MIC_RATE / TEXT_CHARS_PER_S);
         m.tts = TTS_ACTIVE;
         s_turn.tts_msg = i;
         s_turn.silent = true;
-        if (s_turn.texts && muse_settings_speaker_on()) {
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_K10_CARTESIA
+        /* Only recorded notes, never console input, option picks or local notices. */
+        if (s_turn.pcm_bytes && !s_turn.text && s_turn.texts && strcmp(m.id, "local-notice") &&
+            muse_settings_speaker_on() && muse_settings_volume() > 0) {
             s_turn.speech = muse_tts_stream_open(s_turn.texts + i * TEXT_MAX, s_turn.gen, tts_is_current);
+            if (s_turn.speech) {
+                s_turn.silent = false;
+                mark(M_TTS);
+            }
         }
-        if (s_turn.speech) {
-            s_turn.silent = false;
-            s_turn.mp3_len = 0; s_turn.mp3_ended = false;
-            s_turn.kbps = 0; s_turn.down_rate = 0;
-            mp3dec_init(&s_turn.dec);
-            mark(M_TTS);
-            ESP_LOGI(TAG, "PCM streaming TTS requested for message %d", i);
-        }
+#endif
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+        s_turn.pace_us = now_us();
+#endif
         ESP_LOGI(TAG, "showing message %s (%u chars)", m.id, (unsigned)m.len);
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+        if (s_turn.ui_text) {
+            show_ui_reply_page();
+        } else {
+            show_reply_start(m);
+        }
+#else
         show_reply_start(m);
+#endif
         return;
     }
 }
 
 static void tts_data(const uint8_t *data, size_t len)
 {
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    if (native_reply()) {
+        /* Counted as received, before the buffer may clamp it: an empty stream
+         * and one that only overflowed are different failures. */
+        s_turn.tts_rx += (uint32_t)len;
+        s_turn.tts_last_us = now_us();
+    }
+#endif
     if (s_turn.mp3_len + len > MP3_BUF) {
         ESP_LOGW(TAG, "MP3 buffer full, dropping %u bytes", (unsigned)len);
         len = MP3_BUF - s_turn.mp3_len;
@@ -1552,36 +3275,42 @@ static void tts_data(const uint8_t *data, size_t len)
     s_turn.mp3_len += len;
 }
 
-/* PCM already matches the voice task's 16 kHz mono output; no MP3 conversion. */
-static void pump_tts(void)
-{
-    if (!s_turn.speech || s_turn.tts_msg < 0) return;
-    size_t room = xStreamBufferSpacesAvailable(s_out) / sizeof(int16_t);
-    size_t capacity = MINIMP3_MAX_SAMPLES_PER_FRAME;
-    muse_tts_update_t update = muse_tts_stream_read(s_turn.speech, s_pcm16, room < capacity ? room : capacity);
-    if (update.frames && s_turn.gen == s_gen.load()) {
-        size_t written = xStreamBufferSend(s_out, s_pcm16, update.frames * sizeof(int16_t), 0);
-        s_turn.pcm_out += written / sizeof(int16_t); mark(M_AUDIO);
-    }
-    if (update.ended) {
-        msg_t &m = s_turn.msgs[s_turn.tts_msg];
-        muse_tts_stream_close(s_turn.speech); s_turn.speech = nullptr;
-        if (update.failed) ESP_LOGW(TAG, "Streaming TTS failed: %s", muse_tts_last_error());
-        if (s_turn.pcm_out == m.pcm_start) s_turn.silent = true;
-        else {
-            m.pcm_frames = s_turn.pcm_out - m.pcm_start;
-            m.tts = TTS_FINISHED; s_turn.tts_msg = -1;
-        }
-    }
-}
-
 static void tts_end(stream_t *s, bool ok)
 {
     int i = s->msg;
+    const int status = s->status;
     close_stream(s);
     if (i < 0 || i != s_turn.tts_msg) {
         return;
     }
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    if (native_reply()) {
+        s_turn.tts_status = status;
+        if (s_turn.native_note) ESP_LOGI(TAG, "note_diag http ms=%u id=%u status=%d bytes=%u ok=%d",
+            note_ms(), note_tag(s_turn.tts_id), status, (unsigned)s_turn.tts_rx, ok);
+        ESP_LOGI(TAG, "care: audio stream %s HTTP %d, %u bytes, %u frames", s_turn.tts_id, status,
+                 (unsigned)s_turn.tts_rx, (unsigned)s_turn.tts_frames);
+        if (!ok && status == 404 && !s_turn.tts_retried) {
+            /* The official path answered 404: the older one, exactly once. Any
+             * other refusal is final. */
+            s_turn.tts_retried = true;
+            s_turn.mp3_len = 0;
+            s_turn.mp3_ended = false;
+            s_turn.kbps = 0;
+            s_turn.down_rate = 0;
+            mp3dec_init(&s_turn.dec);
+            if (care_tts_open(true)) {
+                return;
+            }
+        }
+        if (!ok) {
+            native_audio_failed("NO VOICE FROM MUSE");
+            return;
+        }
+        s_turn.mp3_ended = true;   /* decode() drains what's here, then checks it had speech */
+        return;
+    }
+#endif
     if (ok) {
         s_turn.mp3_ended = true;   /* decode() drains the rest, then finishes */
     } else {
@@ -1596,12 +3325,34 @@ static void pace_silently(void)
     static const int16_t zeros[256] = {};
     msg_t &m = s_turn.msgs[s_turn.tts_msg];
     uint32_t end = m.pcm_start + m.pcm_frames + TEXT_HOLD_S * MIC_RATE;
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+    if (s_turn.ui_text) {
+        int64_t now = now_us();
+        int64_t dt_us = now - s_turn.pace_us;
+        if (dt_us > 0) {
+            uint32_t adv = (uint32_t)(dt_us * MIC_RATE / 1000000LL);
+            if (adv > 0) {
+                s_turn.pcm_out += adv;
+                s_turn.pace_us = now;
+            }
+        }
+        show_ui_reply_page();
+        if (s_turn.pcm_out >= end) {
+            m.pcm_end = s_turn.pcm_out;
+            m.tts = TTS_FINISHED;
+            s_turn.tts_msg = -1;
+            s_turn.silent = false;
+        }
+        return;
+    }
+#endif
     while (s_turn.pcm_out < end && xStreamBufferSpacesAvailable(s_out) >= sizeof(zeros)) {
         uint32_t n = end - s_turn.pcm_out < 256 ? end - s_turn.pcm_out : 256;
         xStreamBufferSend(s_out, zeros, n * sizeof(int16_t), 0);
         s_turn.pcm_out += n;
     }
     if (s_turn.pcm_out >= end) {
+        m.pcm_end = s_turn.pcm_out;
         m.tts = TTS_FINISHED;
         s_turn.tts_msg = -1;
         s_turn.silent = false;
@@ -1611,10 +3362,15 @@ static void pace_silently(void)
 /* Decodes buffered MP3 while the reply buffer has room. */
 static void decode(void)
 {
-    if (s_turn.speech) return; // Cartesia PCM bypasses the legacy MP3 decoder.
     if (s_turn.tts_msg < 0) {
         return;
     }
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_K10_CARTESIA
+    if (s_turn.speech) {
+        pump_tts();
+        return;
+    }
+#endif
     if (s_turn.silent) {
         pace_silently();
         return;
@@ -1657,6 +3413,12 @@ static void decode(void)
         }
         s_turn.pcm_out += n;
         s_turn.kbps = info.bitrate_kbps;
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+        if (native_reply()) {
+            s_turn.tts_frames += (uint32_t)n;
+            s_turn.tts_last_us = now_us();
+        }
+#endif
     }
     if (off) {
         memmove(s_turn.mp3, s_turn.mp3 + off, s_turn.mp3_len - off);
@@ -1669,6 +3431,20 @@ static void decode(void)
         m.pcm_frames = s_turn.pcm_out - m.pcm_start + rest;
     }
     if (s_turn.mp3_ended && !s_turn.mp3_len) {
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+        if (native_reply() && !s_turn.tts_frames) {
+            /* A 200 with headers and no frames is not a spoken reply. */
+            ESP_LOGW(TAG, "care: reply %s carried no speech (%u bytes)", s_turn.tts_id,
+                     (unsigned)s_turn.tts_rx);
+            native_audio_failed("NO VOICE FROM MUSE");
+            return;
+        }
+#endif
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+        if (s_turn.native_note) ESP_LOGI(TAG, "note_diag decoded ms=%u id=%u frames=%u",
+            note_ms(), note_tag(s_turn.tts_id), (unsigned)s_turn.tts_frames);
+#endif
+        m.pcm_end = s_turn.pcm_out;
         m.pcm_frames = s_turn.pcm_out - m.pcm_start;
         m.tts = TTS_FINISHED;
         s_turn.tts_msg = -1;
@@ -1687,6 +3463,32 @@ static void check_turn(void)
         return;
     }
     bool text = s_turn.text;
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    if (native_reply() && !s_turn.silent && s_turn.tts_msg >= 0 && t - s_turn.tts_last_us > CARE_DEADLINE_US) {
+        /* Audio that stopped arriving: a stall, however long the reply is. */
+        for (auto &stream : s_streams) {
+            if (stream.kind == K_TTS && stream.msg == s_turn.tts_msg) send_reset(stream.id);
+        }
+        native_audio_failed("NO VOICE FROM MUSE");
+        return;
+    }
+#endif
+    bool complete = s_turn.nmsgs > 0;
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    if (native_reply() && complete && !care_any_proven()) {
+        if (t - s_turn.chat_us > CARE_DEADLINE_US) turn_done(false);
+        return;
+    }
+#endif
+    for (int i = 0; i < s_turn.nmsgs; i++) {
+        if (!speakable(s_turn.msgs[i])) {
+            continue;   /* a care row nothing proved ours is not part of the reply */
+        }
+        if (!s_turn.msgs[i].done || s_turn.msgs[i].tts == TTS_QUEUED || s_turn.msgs[i].tts == TTS_ACTIVE) {
+            complete = false;
+            break;
+        }
+    }
     if (t - s_turn.start_us > (text ? TEXT_TURN_CAP_US : TURN_CAP_US)) {
         ESP_LOGW(TAG, "turn hit the time cap");
         /* A voice turn that waited out the cap on a busy agent got no reply at all. */
@@ -1694,30 +3496,46 @@ static void check_turn(void)
             turn_fail("NO REPLY FROM MUSE");
             return;
         }
-        turn_done(false);
+        /* Finished only if every message is, and the agent isn't still working. */
+        turn_done(complete && !s_turn.agent_busy);
         return;
     }
     if (!s_turn.nmsgs) {
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+        if (native_reply() && t - s_turn.chat_us > CARE_DEADLINE_US) {
+            turn_fail("NO REPLY FROM MUSE");
+            return;
+        }
+#endif
+        /* Muse says it's still on it: say so, and play its reply when it comes. */
+        if (!text && !care_active() && s_turn.acked && s_turn.agent_busy && s_incoming_used &&
+            t - s_turn.chat_us > DETACH_US) {
+            turn_detach();
+            return;
+        }
         /* Wait as long as the agent says it's working; the turn cap still applies. */
         if (t - s_turn.chat_us > (text ? TEXT_REPLY_TIMEOUT_US : REPLY_TIMEOUT_US) && !s_turn.agent_busy) {
             turn_fail("NO REPLY FROM MUSE");
         }
         return;
     }
-    for (int i = 0; i < s_turn.nmsgs; i++) {
-        if (!s_turn.msgs[i].done || s_turn.msgs[i].tts == TTS_QUEUED || s_turn.msgs[i].tts == TTS_ACTIVE) {
-            return;
-        }
+    if (!complete) {
+        return;
     }
     if (t - s_turn.last_event_us < SETTLE_US) {
         return;
     }
-    if (s_turn.agent_busy && t - s_turn.last_content_us < (text ? TEXT_BUSY_HOLD_US : BUSY_HOLD_US)) {
+    if (s_turn.agent_busy && !s_turn.detached && t - s_turn.last_content_us < (text ? TEXT_BUSY_HOLD_US : BUSY_HOLD_US)) {
         return;
     }
     ESP_LOGI(TAG, "turn done: %d message(s) in %.1fs", s_turn.nmsgs, (t - s_turn.start_us) / 1e6);
     log_marks();
+    /* Still working (or told so): its next message comes in the background. */
+    bool more = !text && !care_active() && s_incoming_used && (s_turn.detached || s_turn.agent_busy);
     turn_done(true);
+    if (more) {
+        pending_arm();
+    }
 }
 
 /* ---- Inbound dispatch ---- */
@@ -1744,10 +3562,17 @@ static void feed_lines(stream_t *s, const uint8_t *data, size_t len, void (*fn)(
             }
             continue;
         }
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+        const bool trace = s->kind == K_SUB && native_reply() && s_turn.phase != P_IDLE;
+        if (trace && s->overflow) s_turn.care_parse_errors++;
+#endif
         if (s->overflow) {
             ESP_LOGW(TAG, "stream %lld: skipped a line over %u bytes", (long long)s->id, (unsigned)s->cap);
         } else if (s->len) {
             cJSON *j = cJSON_ParseWithLength(s->line, s->len);
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+            if (trace && !j) s_turn.care_parse_errors++;
+#endif
             if (j) {
                 fn(j);
                 cJSON_Delete(j);
@@ -1758,6 +3583,7 @@ static void feed_lines(stream_t *s, const uint8_t *data, size_t len, void (*fn)(
         }
         s->len = 0;
         s->overflow = false;
+        shrink_line(s);
     }
 }
 
@@ -1773,17 +3599,25 @@ static void stream_data(stream_t *s, ConstByteSpan data)
     case K_DICT:
         feed_lines(s, data.data(), data.size(), on_dictation_line);
         break;
-    case K_CHAT: {
+    case K_CHAT:
+    case K_OPTION_STATE: {
         size_t take = data.size() < s->cap - 1 - s->len ? data.size() : s->cap - 1 - s->len;
+        if (take < data.size()) s->overflow = true;
         memcpy(s->line + s->len, data.data(), take);
         s->len += take;
         break;
     }
     case K_TTS:
-        if (s->msg == s_turn.tts_msg) {
+        if (s->msg == s_turn.tts_msg && s->status >= 200 && s->status < 300) {
             tts_data(data.data(), data.size());
         }
         break;
+#if CONFIG_MUSE_REALTIME_VOICE
+    case K_CALL:
+    case K_END_CALL:
+        muse_voice_call_data(s->id, data.data(), data.size());
+        break;
+#endif
     default:
         break;
     }
@@ -1807,12 +3641,35 @@ static bool stream_end(stream_t *s, bool ok)
         close_stream(s);
         s_turn.chat_id = 0;
         if (!ok) {
+#if CONFIG_MUSE_RESEND_NOTES
+            s_turn.note_status = s->status;
+#endif
             turn_fail("MUSE DIDN'T TAKE IT");
         }
         break;
     case K_TTS:
         tts_end(s, ok);
         break;
+    case K_OPTION_STATE: {
+        s->line[s->len] = '\0';
+        cJSON *response = cJSON_Parse(s->line);
+        bool saved = ok && !s->overflow && muse_options_state_response(s_option_save, response);
+        muse_options_result(s_option_save->generation, MUSE_OPTIONS_SELECTED, saved,
+                            saved ? "" : "Answer sent. Check selection in the Muse app.");
+        cJSON_Delete(response);
+        close_stream(s);
+        break;
+    }
+#if CONFIG_MUSE_REALTIME_VOICE
+    case K_CALL:
+    case K_END_CALL: {
+        int64_t id = s->id;
+        int status = s->status;
+        close_stream(s);
+        muse_voice_call_stream_end(id, ok, status);
+        break;
+    }
+#endif
     default:
         break;
     }
@@ -1841,6 +3698,20 @@ static bool on_frame(const DecodedServiceFrame &f)
         if (f.response.status >= 400) {
             return on_http_error(s, f.response);
         }
+#if CONFIG_MUSE_REALTIME_VOICE
+        if (s->kind == K_CALL) {
+            const char *date = nullptr;
+            size_t date_len = 0;
+            for (size_t i = 0; i < f.response.headers.size(); i++) {
+                const HeaderView &h = f.response.headers[i];
+                if (h.key.size() == 4 && !strncasecmp(h.key.data(), "date", 4)) {
+                    date = h.value.data();
+                    date_len = h.value.size();
+                }
+            }
+            muse_voice_call_head(s->id, f.response.status, date, date_len);
+        }
+#endif
         stream_data(s, f.response.body);
         if (f.response.end_body && alive(s, f.stream_id)) {
             return stream_end(s, true);
@@ -1862,6 +3733,10 @@ static bool on_frame(const DecodedServiceFrame &f)
     return true;
 }
 
+/* A device-auth close (4403/4410/4503...) that ended the connection; reported
+ * by drop_connection(). Never erases the device key. */
+static noise_device_key_auth_result_t s_device_close = NOISE_DEVICE_KEY_AUTH_OK;
+
 /* Handles whatever the server sent. Returns false if the connection failed. */
 static bool poll_socket(void)
 {
@@ -1871,9 +3746,21 @@ static bool poll_socket(void)
         if (s_turn.tts_msg >= 0 && MP3_BUF - s_turn.mp3_len < MP3_POLL_ROOM) {
             return true;
         }
+#if CONFIG_MUSE_REALTIME_VOICE
+        if (muse_voice_call_rx_full()) {
+            return true;   /* the voice task is behind on the call's audio */
+        }
+#endif
         ssize_t n = ws_recv(s_conn.tls, s_conn.rx, SCRATCH, false);
         if (n == -2) {
             return true;
+        }
+        if (n == NOISE_DEVICE_KEY_WS_RECV_CLOSED) {
+            if (vm_keyed()) {
+                s_device_close = noise_device_key_auth_result_for_close_code(s_close_code);
+            }
+            ESP_LOGW(TAG, "server closed the connection (code %u)", (unsigned)s_close_code);
+            return false;
         }
         if (n == 0 || n == -1) {
             ESP_LOGW(TAG, "%s", n ? "receive error" : "server closed the connection");
@@ -1906,28 +3793,53 @@ static bool poll_socket(void)
 static void drop_connection(const char *why)
 {
     bool in_turn = s_turn.phase != P_IDLE;
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    in_turn = in_turn || s_care_wait;   /* its event still had to go out */
+#endif
+    noise_device_key_auth_result_t device = s_device_close;
+    s_device_close = NOISE_DEVICE_KEY_AUTH_OK;
     disconnect(why);
     s_auto_next_us = now_us() + s_auto_backoff_us;
     if (in_turn) {
         turn_fail("LOST CONNECTION TO MUSE");
     }
+    if (device != NOISE_DEVICE_KEY_AUTH_OK && device != NOISE_DEVICE_KEY_AUTH_CLOSED) {
+        /* 4403 also covers a stale bearer: fetch fresh credentials next time. */
+        if (device == NOISE_DEVICE_KEY_AUTH_REJECTED) {
+            forget_vm();
+        }
+        muse_hatch_report(MUSE_HATCH_UNREACHABLE, device_auth_error(device));
+        return;
+    }
     muse_hatch_report(MUSE_HATCH_UNTESTED, "");
+}
+
+/* A realtime call is starting, running or ending. */
+static bool call_busy(void)
+{
+#if CONFIG_MUSE_REALTIME_VOICE
+    return muse_voice_call_busy();
+#else
+    return false;
+#endif
 }
 
 static void handle(const cmd_t &cmd)
 {
     switch (cmd.type) {
     case CMD_CONNECT:
-        if (s_turn.phase == P_IDLE) {
+        if (s_turn.phase == P_IDLE && !call_busy()) {
             disconnect("reconnect requested");
             ensure_connected();
         }
         break;
     case CMD_FORGET:
+        muse_options_clear();
         if (s_turn.phase != P_IDLE) {
             turn_fail("SETTINGS CHANGED");
         }
         disconnect("settings changed");
+        pending_clear();
         forget_vm();
         s_auto_next_us = 0;
         s_auto_backoff_us = AUTO_RETRY_MIN_US;
@@ -1949,10 +3861,17 @@ static void handle(const cmd_t &cmd)
         }
         break;
     case CMD_TEXT:
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+    case CMD_UI_TEXT:
+#endif
         if (s_turn.phase != P_IDLE && !s_turn.text) {
             muse_hatch_console("error", "BUSY WITH A VOICE TURN", nullptr);
         } else {
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+            text_begin(cmd.text, cmd.type == CMD_UI_TEXT);
+#else
             text_begin(cmd.text);
+#endif
         }
         free(cmd.text);
         break;
@@ -1963,6 +3882,88 @@ static void handle(const cmd_t &cmd)
         break;
     case CMD_WAKE:   /* only ends hatch_task's resting wait */
         break;
+#if CONFIG_MUSE_PHOTO_NOTES
+    case CMD_PHOTO:
+        photo_attach(cmd.text, cmd.len, cmd.gen);
+        break;
+#endif
+    case CMD_INCOMING:
+        if (cmd.gen != s_gen.load()) {
+            break;   /* a press came first: the rows stay held, offered again once idle */
+        }
+        if (s_turn.phase != P_IDLE) {
+            /* A typed turn has the session: end the voice task's wait, and offer them after it. */
+            ev_t ev = {};
+            ev.type = MUSE_HATCH_EV_ERROR;
+            ev.gen = cmd.gen;
+            xQueueSend(s_events, &ev, pdMS_TO_TICKS(200));
+            break;
+        }
+        incoming_play(cmd.gen);
+        break;
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+    case CMD_CARE:
+        if (cmd.gen == s_gen.load()) {
+            care_begin(cmd.gen, cmd.text);
+        } else {
+            free(cmd.text);
+        }
+        break;
+#endif
+    case CMD_OPTION: {
+        if (!s_option_send) s_option_send = static_cast<muse_options_t *>(psram_alloc(sizeof(*s_option_send)));
+        if (!s_option_save) s_option_save = static_cast<muse_options_t *>(psram_alloc(sizeof(*s_option_save)));
+        if (!s_option_send || !s_option_save) {
+            muse_options_t q;
+            if (muse_options_snapshot(&q)) muse_options_result(q.generation, MUSE_OPTIONS_READY, false, "Out of memory. Try again.");
+            ev_t ev = {}; ev.type = MUSE_HATCH_EV_ERROR; ev.gen = cmd.gen;
+            xQueueSend(s_events, &ev, 0);
+            break;
+        }
+        if (!muse_options_take(s_option_send)) {
+            ev_t ev = {};
+            ev.type = MUSE_HATCH_EV_ERROR;
+            ev.gen = cmd.gen;
+            xQueueSend(s_events, &ev, 0);
+            break;
+        }
+        bool saving = false;
+        for (const auto &stream : s_streams) if (stream.kind == K_OPTION_STATE) saving = true;
+        if (cmd.gen != s_gen.load() || s_turn.phase != P_IDLE || call_busy() || saving) {
+            muse_options_result(s_option_send->generation, MUSE_OPTIONS_READY, false, "Muse is busy. Try again.");
+            ev_t ev = {};
+            ev.type = MUSE_HATCH_EV_ERROR;
+            ev.gen = cmd.gen;
+            xQueueSend(s_events, &ev, 0);
+            break;
+        }
+        if (!s_connected) {
+            muse_options_result(s_option_send->generation, MUSE_OPTIONS_STALE, false, "Reconnect and continue in the Muse app.");
+            ev_t ev = {};
+            ev.type = MUSE_HATCH_EV_ERROR;
+            ev.gen = cmd.gen;
+            xQueueSend(s_events, &ev, 0);
+            break;
+        }
+        if (!turn_start(cmd.gen, false)) {
+            muse_options_result(s_option_send->generation, MUSE_OPTIONS_STALE, false, "Reconnect and continue in the Muse app.");
+            break;
+        }
+        char interaction[40];
+        uint32_t a = esp_random(), b = esp_random(), c = esp_random(), d = esp_random();
+        snprintf(interaction, sizeof(interaction), "%08lx-%04lx-4%03lx-8%03lx-%04lx%08lx",
+                 (unsigned long)a, (unsigned long)(b >> 16), (unsigned long)(b & 0xfff),
+                 (unsigned long)(c & 0xfff), (unsigned long)(c >> 16), (unsigned long)d);
+        cJSON *body = muse_options_chat_body(s_option_send, interaction);
+        if (!body) {
+            muse_options_result(s_option_send->generation, MUSE_OPTIONS_READY, false, "Out of memory. Try again.");
+            turn_fail("OUT OF MEMORY");
+            break;
+        }
+        s_option_sending = true;
+        send_chat(s_option_send->labels[s_option_send->selected], "text", false, body);
+        break;
+    }
     }
 }
 
@@ -1973,8 +3974,12 @@ static void hatch_task(void *arg)
         cmd_t cmd;
         /* Resting, the socket's keepalive (PING_US) needs no quicker polls.
          * Resting unconnected, Wi-Fi may nap (muse_wifi_nap): wait for a
-         * turn or for waking (CMD_WAKE) instead of watching it. */
-        int wait_ms = !s_connected ? (s_resting ? -1 : 200) : s_turn.phase != P_IDLE ? 2 : s_resting ? 500 : 20;
+         * turn or for waking (CMD_WAKE) instead of watching it. A call
+         * wakes it too. */
+        int wait_ms = call_busy() ? 2
+                      : !s_connected ? (s_resting ? -1 : 200)
+                      : s_turn.phase != P_IDLE ? 2
+                      : s_resting ? 500 : 20;
         TickType_t wait = wait_ms < 0 ? portMAX_DELAY : pdMS_TO_TICKS(wait_ms);
         if (xQueueReceive(s_cmds, &cmd, wait) == pdTRUE) {
             handle(cmd);
@@ -1982,6 +3987,13 @@ static void hatch_task(void *arg)
                 handle(cmd);
             }
         }
+#if CONFIG_MUSE_REALTIME_VOICE
+        if (!muse_voice_call_poll()) {
+            drop_connection("call send failed");
+            continue;
+        }
+#endif
+        pending_expire(now_us());   /* connected or not */
         if (!s_connected) {
             if (!muse_wifi_connected()) {
                 s_auto_next_us = 0;
@@ -2016,7 +4028,9 @@ static void hatch_task(void *arg)
             drop_connection("send failed");
             continue;
         }
-        pump_tts();
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+        care_pump();
+#endif
         if (s_turn.phase == P_WAIT_REPLY) {
             start_tts();
             decode();
@@ -2025,11 +4039,21 @@ static void hatch_task(void *arg)
             continue;
         }
         check_turn();
+        for (auto &stream : s_streams) {
+            if (stream.kind == K_OPTION_STATE && now_us() - s_option_state_us > 15000000) {
+                muse_options_result(s_option_save->generation, MUSE_OPTIONS_SELECTED, false,
+                                    "Answer sent. Saving selection timed out.");
+                send_reset(stream.id);
+            }
+        }
+        if (s_turn.phase == P_IDLE && s_pending.replies) {
+            s_incoming = true;   /* held rows not played yet (a press or a typed turn came first) */
+        }
 
         int64_t t = now_us();
         if (t - s_conn.last_rx_us > DEAD_US) {
             drop_connection("server went quiet");
-        } else if (s_turn.phase == P_IDLE && t - s_conn.last_use_us > IDLE_CLOSE_US) {
+        } else if (s_turn.phase == P_IDLE && !call_busy() && !s_pending.active && !muse_options_waiting() && t - s_conn.last_use_us > IDLE_CLOSE_US) {
             disconnect("idle");
             muse_hatch_report(MUSE_HATCH_UNTESTED, "");
             s_auto_next_us = INT64_MAX;   /* the next turn connects */
@@ -2078,24 +4102,45 @@ extern "C" void muse_hatch_start(void)
     if (!s_events) {
         s_events = xQueueCreate(16, sizeof(ev_t));
     }
-    s_in = xStreamBufferCreateWithCaps(IN_BYTES, 1, MALLOC_CAP_SPIRAM);
+    /* A byte over: a stream buffer made with caps keeps one back (FreeRTOS's
+     * static buffers do), and with an odd room left, a send that fills it stops
+     * halfway through a sample. */
+    s_in = xStreamBufferCreateWithCaps(IN_BYTES + 1, 1, MALLOC_CAP_SPIRAM);
     s_out = xStreamBufferCreateWithCaps(OUT_BYTES, 1, MALLOC_CAP_SPIRAM);
     s_turn.chunk = static_cast<uint8_t *>(psram_alloc(DICT_CHUNK_BYTES + sizeof(MUSE_HATCH_NOTE_TAIL)));
     s_turn.mp3 = static_cast<uint8_t *>(psram_alloc(MP3_BUF));
     s_turn.note = VOICE_NOTE ? static_cast<uint8_t *>(psram_alloc(NOTE_PART_BYTES)) : nullptr;
+#if CONFIG_MUSE_LATEST_REPLY
+    s_turn.texts = static_cast<char *>(heap_caps_malloc(MAX_MSGS * TEXT_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!s_turn.texts) {
+        ESP_LOGW(TAG, "latest reply receiver allocation failed");
+        muse_review_unavailable();
+    }
+#else
     s_turn.texts = static_cast<char *>(psram_alloc(MAX_MSGS * TEXT_MAX));   /* captions just stay untimed without it */
+#endif
     s_pcm = static_cast<int16_t *>(psram_alloc(MINIMP3_MAX_SAMPLES_PER_FRAME * sizeof(int16_t)));
     s_pcm16 = static_cast<int16_t *>(psram_alloc((MINIMP3_MAX_SAMPLES_PER_FRAME + 8) * sizeof(int16_t)));
+    bool lines = true;
     for (auto &s : s_streams) {
         s.line = static_cast<char *>(psram_alloc(NDJSON_LINE_MAX));
         s.cap = NDJSON_LINE_MAX;
+        if (!s.line) lines = false;
     }
     s_turn.tts_msg = -1;
+#if CONFIG_MUSE_REALTIME_VOICE
+    muse_voice_call_init();   /* calls stay unavailable if it fails; notes still work */
+#endif
     /* Stack in PSRAM: TLS, Noise and the MP3 decoder (~16 KB of scratch) all run here. */
     if (!s_cmds || !s_events || !s_in || !s_out || !s_turn.chunk || !s_turn.mp3 || (VOICE_NOTE && !s_turn.note) || !s_pcm || !s_pcm16 ||
+        !lines ||
         xTaskCreatePinnedToCoreWithCaps(hatch_task, "muse_chat", 48 * 1024, nullptr, 5, nullptr, 0,
                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         ESP_LOGE(TAG, "start failed");
+        for (auto &s : s_streams) {   /* only the task uses these */
+            heap_caps_free(s.line);
+            s.line = nullptr;
+        }
     }
 }
 
@@ -2114,8 +4159,20 @@ extern "C" bool muse_hatch_ready(void)
     return s_cmds && muse_hatch_configured() && muse_wifi_connected();
 }
 
+#if CONFIG_MUSE_RESEND_NOTES
+static muse_chat_fail_t s_last_fail;   /* voice task: muse_chat_turn_failure() */
+
+extern "C" muse_chat_fail_t muse_chat_turn_failure(void)
+{
+    return s_last_fail;
+}
+#endif
+
 extern "C" void muse_hatch_turn_begin(void)
 {
+#if CONFIG_MUSE_RESEND_NOTES
+    s_last_fail = MUSE_CHAT_FAIL_NONE;
+#endif
     uint32_t gen = ++s_gen;
     xStreamBufferReset(s_in);
     drain_out();
@@ -2130,7 +4187,8 @@ extern "C" void muse_hatch_turn_audio(const int16_t *pcm, size_t frames)
     }
 }
 
-/* Both ends move whole frames, so the buffer never splits one. */
+/* Both ends move whole frames, and the buffer holds a whole number of them (see
+ * its creation), so a send that fills it never splits one. */
 extern "C" size_t muse_hatch_turn_audio_wait(const int16_t *pcm, size_t frames, int wait_ms)
 {
     return xStreamBufferSend(s_in, pcm, frames * sizeof(int16_t), pdMS_TO_TICKS(wait_ms)) / sizeof(int16_t);
@@ -2156,6 +4214,49 @@ extern "C" void muse_hatch_set_resting(bool resting)
     }
 }
 
+#if CONFIG_MUSE_REALTIME_VOICE
+/* ---- For the realtime call (muse_voice_call_priv.h), on this task ---- */
+
+/* The call sizes its reply-buffer headroom by the largest frame body. */
+static_assert(SCRATCH <= MUSE_SESSION_FRAME_MAX, "inbound frames outgrew the call's reply headroom");
+
+extern "C" int64_t muse_session_call_open(bool media, const char *path, const char *content_type, const char *body,
+                                          bool end_body)
+{
+    if (!s_connected) {
+        return 0;
+    }
+    return open_stream(media ? K_CALL : K_END_CALL, "POST", path, content_type,
+                       media ? "application/x-ndjson" : "application/json", body, end_body);
+}
+
+extern "C" bool muse_session_call_send(int64_t id, const uint8_t *data, size_t len, bool end_body)
+{
+    if (!s_connected) {
+        return false;
+    }
+    if (!find_stream(id)) {
+        return true;   /* the stream already ended: nothing to send it */
+    }
+    return send_body(id, data, len, end_body);
+}
+
+extern "C" void muse_session_call_reset(int64_t id)
+{
+    send_reset(id);
+}
+
+extern "C" bool muse_session_call_connect(void)
+{
+    return ensure_connected();
+}
+
+extern "C" void muse_session_call_wake(void)
+{
+    post(CMD_WAKE, 0);
+}
+#endif
+
 extern "C" void muse_hatch_text_turn(char *text)
 {
     cmd_t cmd{ CMD_TEXT, 0, text };
@@ -2168,9 +4269,91 @@ extern "C" void muse_hatch_text_turn(char *text)
     }
 }
 
+#if CONFIG_MUSE_BOARD_WXM_WG1200
+extern "C" void muse_chat_ui_text_turn(char *text)
+{
+    cmd_t cmd{ CMD_UI_TEXT, 0, text };
+    if (!s_cmds || !muse_hatch_configured()) {
+        muse_hatch_console("error", "MUSE NOT SET UP", nullptr);
+        muse_state_set_asleep(false);
+        muse_state_set_mode(MUSE_MODE_ERROR);
+        muse_state_set_caption("MUSE NOT SET UP");
+        free(text);
+    } else if (xQueueSend(s_cmds, &cmd, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        muse_hatch_console("error", "BUSY", nullptr);
+        free(text);
+    }
+}
+#endif
+
 extern "C" void muse_hatch_text_cancel(void)
 {
     post(CMD_TEXT_CANCEL, 0);
+}
+
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
+extern "C" void muse_hatch_care_turn(const char *message)
+{
+    if (!s_cmds || !message || !message[0] || !muse_hatch_configured()) {
+        return;
+    }
+    const size_t n = strlen(message) + 1;
+    char *copy = static_cast<char *>(malloc(n));
+    if (!copy) {
+        return;
+    }
+    memcpy(copy, message, n);
+    /* A turn of its own, numbered here like a press's, so a press replaces it. */
+    uint32_t gen = ++s_gen;
+    drain_out();
+    cmd_t cmd{ CMD_CARE, gen, copy };
+    if (xQueueSend(s_cmds, &cmd, pdMS_TO_TICKS(200)) != pdTRUE) {
+        free(copy);
+        ESP_LOGW(TAG, "care: session queue full");
+        return;
+    }
+    ESP_LOGI(TAG, "care: event queued (%u bytes)", (unsigned)(n - 1));
+}
+#endif
+
+#if CONFIG_MUSE_PHOTO_NOTES
+extern "C" uint32_t muse_chat_note_id(void)
+{
+    return s_gen.load();   /* muse_hatch_turn_begin() moved it for the note */
+}
+
+extern "C" bool muse_chat_attach_jpeg(char *jpeg_base64, size_t len, uint32_t note)
+{
+    if (!s_cmds || len > MUSE_CHAT_PHOTO_MAX || !muse_chat_is_jpeg_base64(jpeg_base64, len)) {
+        free(jpeg_base64);
+        return false;
+    }
+    cmd_t cmd{ CMD_PHOTO, note, jpeg_base64, len };
+    if (xQueueSend(s_cmds, &cmd, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        free(jpeg_base64);
+        return false;
+    }
+    return true;
+}
+#endif
+
+extern "C" bool muse_hatch_incoming(void)
+{
+    s_incoming_used = true;
+    if (muse_options_pending()) {
+        uint32_t gen = ++s_gen;
+        drain_out();
+        post(CMD_OPTION, gen);
+        return true;
+    }
+    if (!s_incoming.exchange(false)) {
+        return false;
+    }
+    /* A turn of its own, numbered here like a press's, so a press that follows replaces it. */
+    uint32_t gen = ++s_gen;
+    drain_out();
+    post(CMD_INCOMING, gen);
+    return true;
 }
 
 extern "C" muse_hatch_ev_t muse_hatch_turn_event(char *text, size_t cap)
@@ -2179,35 +4362,66 @@ extern "C" muse_hatch_ev_t muse_hatch_turn_event(char *text, size_t cap)
     while (xQueueReceive(s_events, &ev, 0) == pdTRUE) {
         if (ev.gen == s_gen.load()) {
             strlcpy(text, ev.text, cap);
+#if CONFIG_MUSE_RESEND_NOTES
+            if (ev.type == MUSE_HATCH_EV_ERROR) {
+                s_last_fail = ev.fail;
+            }
+#endif
             return ev.type;
         }
     }
     return MUSE_HATCH_EV_NONE;
 }
 
+/* Both caption paging and the rim follow the message at the playback cursor. */
+static int reply_message_at(size_t played)
+{
+    int message = -1;
+    for (int i = 0; i < s_turn.nmsgs; i++) {
+        const msg_t &m = s_turn.msgs[i];
+        if (m.tts >= TTS_ACTIVE && m.len && m.pcm_start <= played) message = i;
+    }
+    return message;
+}
+
+static uint32_t reply_frames(const msg_t &m, size_t caption_len)
+{
+    return m.pcm_frames ? m.pcm_frames : (uint32_t)((uint64_t)caption_len * MIC_RATE / SPEECH_CHARS_PER_S);
+}
+
+extern "C" float muse_turn_progress(size_t played, int *message)
+{
+    int i = reply_message_at(played);
+    if (message) *message = i;
+    if (i < 0) return 0;
+    const msg_t &m = s_turn.msgs[i];
+    size_t len = s_turn.texts ? CAPTION_LEN(s_turn.texts + i * TEXT_MAX) : m.len;
+    uint32_t frames = reply_frames(m, len);
+    if (!frames) return 0;
+    size_t elapsed = played - m.pcm_start;
+    bool complete = m.tts == TTS_FINISHED && m.pcm_end && played >= m.pcm_end;
+    if (complete) return 1;
+    float fraction = (float)elapsed / frames;
+    return fraction < 0.99f ? fraction : 0.99f;
+}
+
 extern "C" bool muse_hatch_turn_caption(size_t played, char *out, size_t cap)
 {
-    /* The message being spoken: the last one whose speech has started. */
-    const msg_t *m = nullptr;
-    const char *text = nullptr;
-    for (int i = 0; i < s_turn.nmsgs && s_turn.texts; i++) {
-        const msg_t &c = s_turn.msgs[i];
-        if (c.tts >= TTS_ACTIVE && c.len && c.pcm_start <= played) {
-            m = &c;
-            text = s_turn.texts + i * TEXT_MAX;
-        }
-    }
+    if (!s_turn.texts) return false;
+    int i = reply_message_at(played);
+    const msg_t *m = i >= 0 ? &s_turn.msgs[i] : nullptr;
+    const char *text = i >= 0 ? s_turn.texts + i * TEXT_MAX : nullptr;
     if (!m) {
         /* Nothing said yet: the reply's opening page, to read while the speech is on its way. */
         for (int i = 0; i < s_turn.nmsgs && s_turn.texts; i++) {
-            if (s_turn.msgs[i].len) {
+            if (s_turn.msgs[i].len && speakable(s_turn.msgs[i])) {
                 return muse_hatch_caption_at(s_turn.texts + i * TEXT_MAX, 0, out, cap);
             }
         }
         return false;
     }
-    size_t len = strlen(text);
-    uint32_t frames = m->pcm_frames ? m->pcm_frames : (uint32_t)(len * MIC_RATE / SPEECH_CHARS_PER_S);
+    size_t len = CAPTION_LEN(text);
+    uint32_t frames = reply_frames(*m, len);
     size_t at = frames ? (size_t)((uint64_t)(played - m->pcm_start) * len / frames) : 0;
     if (at >= len) {
         at = len ? len - 1 : 0;

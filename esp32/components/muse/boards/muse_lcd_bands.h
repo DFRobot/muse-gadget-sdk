@@ -17,8 +17,11 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include "esp_lv_adapter.h"
+
+#include "../muse_board_win.h"   /* muse_board_win_t (beside muse_board.h) */
 
 /*
  * LVGL on a QSPI panel, drawn in a few tall bands in PSRAM.
@@ -56,3 +59,49 @@ lv_display_t *muse_lcd_bands_register(esp_lv_adapter_display_config_t cfg, int l
  * this, whichever core it's called from.
  */
 void muse_lcd_bands_run(void (*fn)(void *arg), void *arg);
+
+/*
+ * The panel's tearing-effect output on `gpio` (high during vertical
+ * blanking; the panel sends it once told to, DCS 35h). Each band LVGL sends
+ * then goes out at a moment its write won't meet the panel's scan (usually
+ * at once): no tear line where the scan would have passed the write. Logs
+ * the refresh period, and how many bands it held or couldn't keep clear,
+ * every 1000 bands. Call it after muse_lcd_bands_register. Frames drawn with
+ * muse_lcd_bands_frame are timed the same way.
+ */
+void muse_lcd_bands_set_te(int gpio);
+
+/*
+ * Draws the rectangle (x1, y1)-(x2, y2) (end exclusive) without LVGL, in
+ * pieces of `rows` rows (even; fewer if a piece wouldn't fit chunk_bytes):
+ * fill(dst, stride, row, rows, arg) writes rows [row, row + rows) of the
+ * rectangle in the panel's byte order into dst, which is 16-byte aligned,
+ * stride bytes a row. Runs on the send task (fill too) and returns once the
+ * last piece has gone. LVGL must be paused or have nothing to draw there.
+ */
+/* The panel's gap (esp_lcd_panel_set_gap), for muse_lcd_bands_frame, which
+ * writes the panel's memory directly. */
+void muse_lcd_bands_set_gap(int x, int y);
+typedef void (*muse_lcd_fill_fn)(uint8_t *dst, int stride, int row, int rows, void *arg);
+void muse_lcd_bands_frame(int x1, int y1, int x2, int y2, int rows, muse_lcd_fill_fn fill, void *arg);
+
+/*
+ * muse_board_t.draw_windows: n windows of a picture whose top left is (x0,
+ * y0), each its own panel window (CASET / RASET, then its pieces as Memory
+ * Write and Write Continue), the rest of the panel left as it was. Each piece
+ * is as many of its window's rows as a DMA buffer holds (in fours; rows is
+ * muse_board_t's and unused), filled while the one
+ * before is on the wire, the mic ring and the turn dot painted on it as on a
+ * frame. Timed against the scan a group of touching windows at a time (each
+ * group's write held clear of the scan over its own rows; its own stats line:
+ * "video window group"). Same rules as muse_lcd_bands_frame.
+ */
+typedef void (*muse_lcd_fill_win_fn)(uint8_t *dst, int stride, int x, int y, int w, int rows, void *arg);
+void muse_lcd_bands_windows(int x0, int y0, const muse_board_win_t *win, int n, int rows, muse_lcd_fill_win_fn fill,
+                            void *arg);
+/* muse_board_t.panel_writes: bumped by every band LVGL sends and every muse_lcd_bands_run (frames and
+ * windows included). */
+uint32_t muse_lcd_bands_writes(void);
+
+/* The send task's stack never used yet, in bytes (0: not started): muse_board_t.panel_stack_free. */
+uint32_t muse_lcd_bands_stack_free(void);

@@ -18,61 +18,28 @@
 
 #include "freertos/FreeRTOS.h"
 #include "sdkconfig.h"
+#if CONFIG_MUSE_MIRROR
+#include "freertos/task.h"
+#endif
 
 #if !CONFIG_MUSE_CONSOLE_UART
 #include "driver/usb_serial_jtag.h"
-
-#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
-#include <fcntl.h>
-#include <unistd.h>
 #include "driver/usb_serial_jtag_vfs.h"
-#include "hal/usb_serial_jtag_ll.h"
-#include "freertos/task.h"
 
-static int s_usb_fd = -1;
-
-esp_err_t muse_console_install(size_t rx_buf)
-{
-    (void)rx_buf;
-    if (s_usb_fd >= 0) return ESP_OK;
-    // The boot console already registers this VFS; keep its shared TX lock.
-    // No driver, ISR or RX/TX ring buffers are allocated in setup mode.
-    usb_serial_jtag_vfs_use_nonblocking();
-#if CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG
-    s_usb_fd = open("/dev/secondary", O_RDWR | O_NONBLOCK);
-#else
-    s_usb_fd = open("/dev/usbserjtag", O_RDWR | O_NONBLOCK);
-#endif
-    return s_usb_fd >= 0 ? ESP_OK : ESP_FAIL;
-}
-
-void muse_console_close(void)
-{
-    if (s_usb_fd >= 0) close(s_usb_fd);
-    s_usb_fd = -1;
-}
-
-bool muse_console_getc(uint8_t *c)
-{
-    // IDF 6.0.1 VFS nonblocking read checks only the driver's ring buffer,
-    // so it reports no data without a driver. Poll the hardware RX FIFO.
-    while (s_usb_fd >= 0) {
-        if (usb_serial_jtag_ll_read_rxfifo(c, 1) == 1) return true;
-        vTaskDelay(pdMS_TO_TICKS(2));
-    }
-    return false;
-}
-
-void muse_console_write(const void *buf, size_t n)
-{
-    if (s_usb_fd >= 0) write(s_usb_fd, buf, n);
-}
-#else
 esp_err_t muse_console_install(size_t rx_buf)
 {
     usb_serial_jtag_driver_config_t cfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
     cfg.rx_buffer_size = rx_buf;
-    return usb_serial_jtag_driver_install(&cfg);
+    esp_err_t err = usb_serial_jtag_driver_install(&cfg);
+#if CONFIG_VFS_SUPPORT_IO && CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG_ENABLED
+    /* IDF builds this VFS only for a USB Serial/JTAG console. */
+    if (err == ESP_OK) {
+        /* stdout/logs must share the driver's TX ring with console writes,
+         * rather than writing directly to its hardware FIFO. */
+        usb_serial_jtag_vfs_use_driver();
+    }
+#endif
+    return err;
 }
 
 bool muse_console_getc(uint8_t *c)
@@ -80,11 +47,42 @@ bool muse_console_getc(uint8_t *c)
     return usb_serial_jtag_read_bytes(c, 1, portMAX_DELAY) == 1;
 }
 
-void muse_console_write(const void *buf, size_t n)
+#if CONFIG_MUSE_MIRROR
+bool muse_console_read(uint8_t *buf, size_t n, int ms)
 {
-    usb_serial_jtag_write_bytes(buf, n, portMAX_DELAY);
+    TickType_t until = xTaskGetTickCount() + pdMS_TO_TICKS(ms);
+    while (n) {
+        TickType_t left = until - xTaskGetTickCount();
+        int got = (int32_t)left > 0 ? usb_serial_jtag_read_bytes(buf, n, left) : 0;
+        if (got <= 0) return false;
+        buf += got;
+        n -= got;
+    }
+    return true;
+}
+
+int muse_console_write_bytes(const void *buf, size_t n, int ms)
+{
+    return usb_serial_jtag_write_bytes(buf, n, pdMS_TO_TICKS(ms));
+}
+
+bool muse_console_set_baud(int baud)
+{
+    (void)baud;
+    return false;
 }
 #endif
+
+/* A stalled host must not keep the UI snapshot timer holding its lock.
+ * Queue each line in one driver call: the ring takes all of it or none. */
+bool muse_console_write(const void *buf, size_t n)
+{
+    if (!n) {
+        return true;
+    }
+    int written = usb_serial_jtag_write_bytes(buf, n, pdMS_TO_TICKS(200));
+    return written > 0 && (size_t)written == n;
+}
 
 bool muse_console_host(void)
 {
@@ -94,6 +92,12 @@ bool muse_console_host(void)
 #else
 #include "driver/uart.h"
 #include "driver/uart_vfs.h"
+#if CONFIG_MUSE_BOARD_WXM_WG1200 && CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG
+#include "driver/usb_serial_jtag.h"
+#define WG1200_DUAL_USB_CONSOLE 1
+#else
+#define WG1200_DUAL_USB_CONSOLE 0
+#endif
 #if CONFIG_PM_LIGHT_SLEEP_CALLBACKS
 #include "esp_attr.h"
 #include "esp_pm.h"
@@ -168,6 +172,15 @@ esp_err_t muse_console_install(size_t rx_buf)
     esp_err_t err = uart_driver_install(PORT, rx_buf, 0, 0, NULL, 0);
     if (err == ESP_OK) {
         uart_vfs_dev_use_driver(PORT);
+#if WG1200_DUAL_USB_CONSOLE
+        /* WG1200 exposes both ESP32-S3 USB_SERIAL_JTAG (303a:1001) and CH340 UART0
+         * (1a86:7523) behind its internal USB 2.0 hub. Secondary console already
+         * mirrors stdout/logs to USB_SERIAL_JTAG; install its RX driver too so
+         * serial commands (>sdk_token=..., >boot.weatherxm) work on either port. */
+        usb_serial_jtag_driver_config_t usj_cfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+        usj_cfg.rx_buffer_size = rx_buf;
+        (void)usb_serial_jtag_driver_install(&usj_cfg);
+#endif
 #if CONFIG_PM_LIGHT_SLEEP_CALLBACKS
         wake_on_rx();
 #endif
@@ -177,6 +190,16 @@ esp_err_t muse_console_install(size_t rx_buf)
 
 bool muse_console_getc(uint8_t *c)
 {
+#if WG1200_DUAL_USB_CONSOLE
+    for (;;) {
+        if (usb_serial_jtag_read_bytes(c, 1, 0) == 1) {
+            return true;
+        }
+        if (uart_read_bytes(PORT, c, 1, pdMS_TO_TICKS(20)) == 1) {
+            return true;
+        }
+    }
+#else
     if (uart_read_bytes(PORT, c, 1, portMAX_DELAY) != 1) {
         return false;
     }
@@ -186,12 +209,48 @@ bool muse_console_getc(uint8_t *c)
     }
 #endif
     return true;
+#endif
 }
 
-void muse_console_write(const void *buf, size_t n)
+bool muse_console_write(const void *buf, size_t n)
 {
-    uart_write_bytes(PORT, buf, n);
+#if WG1200_DUAL_USB_CONSOLE
+    if (n && usb_serial_jtag_is_connected()) {
+        (void)usb_serial_jtag_write_bytes(buf, n, pdMS_TO_TICKS(50));
+    }
+#endif
+    return uart_write_bytes(PORT, buf, n) == (int)n;
 }
+
+#if CONFIG_MUSE_MIRROR
+bool muse_console_read(uint8_t *buf, size_t n, int ms)
+{
+    TickType_t until = xTaskGetTickCount() + pdMS_TO_TICKS(ms);
+    while (n) {
+        TickType_t left = until - xTaskGetTickCount();
+        int got = (int32_t)left > 0 ? uart_read_bytes(PORT, buf, n, left) : 0;
+        if (got <= 0) return false;
+#if CONFIG_PM_LIGHT_SLEEP_CALLBACKS
+        if (s_held) xTimerReset(s_awake_timer, 0);
+#endif
+        buf += got;
+        n -= got;
+    }
+    return true;
+}
+
+int muse_console_write_bytes(const void *buf, size_t n, int ms)
+{
+    (void)ms;  /* UART has no TX ring or flow control: this waits for wire time. */
+    return uart_write_bytes(PORT, buf, n);
+}
+
+bool muse_console_set_baud(int baud)
+{
+    uart_wait_tx_done(PORT, pdMS_TO_TICKS(500));
+    return uart_set_baudrate(PORT, baud ? baud : CONFIG_ESP_CONSOLE_UART_BAUDRATE) == ESP_OK;
+}
+#endif
 
 bool muse_console_host(void)
 {

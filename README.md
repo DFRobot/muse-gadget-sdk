@@ -23,6 +23,8 @@ limitations under the License.
   </picture>
 </p>
 
+> **DFRobot UNIHIKER K10 Full:** Build with the [K10 wake-word instructions](esp32/devices/dfrobot-unihiker-k10.md). Hold A to record a voice note and release to send. Tap A to read the latest reply. Enable **Wake word** in the B menu and say “Hey Muse” to start a Wi-Fi call. Press A to hang up.
+
 Muse gadgets are open source devices you build yourself. Program an
 off-the-shelf ESP32 board or set up a Raspberry Pi with our device SDKs, then
 connect Muse to your displays, buttons, sensors, actuators, and whatever else
