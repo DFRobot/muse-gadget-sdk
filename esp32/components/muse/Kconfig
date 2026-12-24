@@ -92,7 +92,7 @@ menu "Muse"
 
     config MUSE_LATEST_REPLY
         bool "Latest reply screen"
-        depends on (MUSE_BOARD_WAVESHARE_S3_175C || MUSE_BOARD_DFROBOT_UNIHIKER_K10) && SPIRAM && MUSE_HATCH
+        depends on MUSE_BOARD_WAVESHARE_S3_175C && SPIRAM && MUSE_HATCH
         default y if MUSE_BOARD_WAVESHARE_S3_175C
         help
             Swipe right from Main to reread the latest received answer.
@@ -766,6 +766,14 @@ menu "Muse"
             at any size. A page with Chinese, Japanese or Korean in it
             (MUSE_CJK_FONT) or accented letters (MUSE_LATIN_FONT) shows in
             that font, as on the band, whatever the Text size.
+
+    config MUSE_K10_CARTESIA
+        bool "Optional Cartesia PCM streaming TTS"
+        depends on MUSE_BOARD_DFROBOT_UNIHIKER_K10 && MUSE_HATCH && SPIRAM
+        default y
+        help
+            Read voice-note replies over TLS only when a user configures
+            a Cartesia key through USB. Live calls use Muse audio.
 
     config MUSE_HATCH
         bool "Muse's own voice session"

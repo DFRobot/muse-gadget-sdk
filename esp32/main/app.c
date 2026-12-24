@@ -137,6 +137,9 @@
 #include "setup_boot.h"
 #if CONFIG_MUSE_ENABLED
 #include "muse_glue.h"
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+#include "credentials/sdk_credentials.h"
+#endif
 #include "muse_input.h"
 #include "muse_wakeword_glue.h"
 #include "muse_settings.h"
@@ -4408,6 +4411,25 @@ bool app_confirm_pairing_press(int64_t pressed_after_us, bool talk_key) {
     return true;
 }
 
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+bool app_credentials_begin(void) {
+    return operation_gate_take(0, "USB credential configuration");
+}
+
+void app_credentials_end(void) {
+    operation_gate_give();
+}
+
+bool app_credentials_factory_locked(void) {
+    if (!reset_setup_with_gate_held("K10 USB reset", SETUP_RESET_FORGET_WIFI)) return false;
+#if CONFIG_MUSE_GADGET_BLE_AUDIO
+    mg_glue_settings_reset();
+#endif
+    muse_settings_factory_reset();
+    return true;
+}
+#endif
+
 static void reset_setup_task(void *arg) {
     (void)arg;
     reset_setup_from_control("Muse menu reset", SETUP_RESET_FORGET_WIFI);
@@ -4949,6 +4971,9 @@ void app_run(void) {
     wifi_mgr_init();   /* identity_init() reads the STA MAC from the coprocessor */
 #endif
     identity_init();
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+    sdk_credentials_init();
+#endif
     muse_boot_mark("identity");
 #if CONFIG_MUSE_ENABLED
     muse_glue_storage_ready();
@@ -5374,6 +5399,9 @@ void app_run(void) {
 
 #if CONFIG_MUSE_ENABLED
     muse_glue_link_ready();
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+    sdk_credentials_link_ready();
+#endif
 #endif
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
     owner_wipe_replay();   // an owner change's cleanup a power cut stopped

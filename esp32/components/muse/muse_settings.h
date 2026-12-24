@@ -136,11 +136,6 @@ void muse_settings_set_call_greeting(bool on);
 bool muse_settings_call_aec(void);
 void muse_settings_set_call_aec(bool on);
 #endif
-#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
-#define MUSE_REPLY_GAIN_COUNT 4
-unsigned muse_settings_reply_gain(void);
-void muse_settings_set_reply_gain(unsigned preset);
-#endif
 bool muse_settings_voice_notes(void);
 void muse_settings_set_voice_notes(bool on);
 #if CONFIG_MUSE_WAKEWORD_ENABLE
@@ -163,6 +158,8 @@ void muse_settings_hatch_vm(char out[MUSE_VM_MAX + 1]);
 void muse_settings_hatch_token(char out[MUSE_TOKEN_MAX + 1]);
 size_t muse_settings_hatch_token_len(void);
 
+/* K10 local volume also controls mute: 0 off, positive on. Phone level
+ * and speaker writes remain independent; volume() returns the raw level. */
 void muse_settings_set_volume(int pct);
 void muse_settings_set_speaker_on(bool on);
 /* The same, made from outside the gadget (shown with "Set by phone"). */

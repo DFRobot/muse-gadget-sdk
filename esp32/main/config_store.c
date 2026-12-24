@@ -419,6 +419,13 @@ bool config_erase_key(const char *key) {
 config_key_lookup_t config_key_lookup(const char *key) {
     nvs_handle_t h;
     esp_err_t err = nvs_open(NS, NVS_READONLY, &h);
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+    // First USB setup may precede the first write to homehub. Keep the
+    // existing fail-closed behavior for pairing, journals and owner keys.
+    if (err == ESP_ERR_NVS_NOT_FOUND && (!strcmp(key, "sdk_token") || !strcmp(key, "cartesia_tts"))) {
+        return CONFIG_KEY_NOT_FOUND;
+    }
+#endif
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "lookup %s failed to open NVS: %s", key,
                  esp_err_to_name(err));

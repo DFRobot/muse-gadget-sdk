@@ -33,6 +33,10 @@
 #include "mg_loud1s.h"   /* the loudest 1 s window in the "recorded" line (header-only) */
 #include "muse_adpcm.h"
 #include "muse_audio.h"
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_K10_CARTESIA
+#include "tts/tts_stream.h"
+static atomic_int s_ttstest;   /* 0 idle, 1 short, 2 long */
+#endif
 #include "muse_mic_ring.h"
 #include "muse_board.h"
 #include "muse_chat.h"
@@ -42,9 +46,6 @@
 #include "muse_photo_note.h"
 #endif
 #include "muse_settings.h"
-#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_LATEST_REPLY
-#include "muse_latest_reply.h"
-#endif
 #include "muse_motion.h"
 #include "muse_state.h"
 #include "muse_wakeword_glue.h"
@@ -2040,28 +2041,6 @@ static void call_view(muse_voice_view_t view)
 /* One read/write per pass paces the shared duplex bus. PTT admits the held
  * interval plus a bounded capture-lag tail; never idle pre-roll or a block
  * crossing into a different press. */
-#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
-static void apply_reply_gain(int16_t *pcm, size_t frames, unsigned preset)
-{
-    static const float gains[MUSE_REPLY_GAIN_COUNT] = {1.0f, 3.16227766f, 7.94328235f, 15.84893192f};
-    if (preset == 0 || preset >= MUSE_REPLY_GAIN_COUNT) return;
-    const float gain = gains[preset];
-    const float knee = 23198.0f;
-    const float ceiling = 29204.0f;
-    const float span = ceiling - knee;
-    for (size_t i = 0; i < frames; ++i) {
-        float sample = pcm[i] * gain;
-        float mag = fabsf(sample);
-        if (mag > knee) {
-            const float over = mag - knee;
-            mag = knee + span * (over / (span + over));
-        }
-        const int16_t rounded = (int16_t)lroundf(mag);
-        pcm[i] = sample < 0 ? -rounded : rounded;
-    }
-}
-#endif
-
 static void run_call(bool ptt, size_t waking_chunks, bool followup)
 {
     static int16_t out[MUSE_AUDIO_CHUNK];
@@ -2071,9 +2050,6 @@ static void run_call(bool ptt, size_t waking_chunks, bool followup)
     muse_vc_gate_init(&c.gate, false, ptt ? 0 : CALL_TAIL_US);
     bool ended = false;
     int64_t caption_until = 0;
-#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
-    const unsigned reply_gain = muse_settings_reply_gain();
-#endif
 #if CONFIG_LV_USE_SNAPSHOT
     int64_t last_write = 0, longest_write_gap = 0;
     unsigned empty_during_speech = 0, write_errors = 0;
@@ -2232,10 +2208,20 @@ static void run_call(bool ptt, size_t waking_chunks, bool followup)
             muse_vc_gate_flush(&c.gate, now);
         }
 #if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
-        apply_reply_gain(out, n, reply_gain);
-#endif
+        /* Keep the gate and AEC on the exact limited signal sent to the codec. */
+        static int16_t reference[MUSE_AUDIO_CHUNK];
+        voice_fed();
+        int64_t write_start = esp_timer_get_time();
+        esp_err_t written = muse_audio_k10_write_reference(n ? out : silence, n ? n : MUSE_AUDIO_CHUNK, reference);
+        slow_audio("speaker write", write_start, written);
+        voice_fed();
+        if (written == ESP_OK) memcpy(out, reference, n * sizeof(*out));
+        else memset(out, 0, n * sizeof(*out));
+        if (n) muse_vc_gate_playout(&c.gate, out, n, now, CALL_SPEAKER_LAG_US);
+#else
         if (n) muse_vc_gate_playout(&c.gate, out, n, now, CALL_SPEAKER_LAG_US);
         esp_err_t written = muse_audio_write(n ? out : silence, n ? n : MUSE_AUDIO_CHUNK);
+#endif
 #if CONFIG_LV_USE_SNAPSHOT
         int64_t write_at = esp_timer_get_time();
         if (last_write && n && write_at - last_write > longest_write_gap) longest_write_gap = write_at - last_write;
@@ -2316,9 +2302,6 @@ static void run_call(bool ptt, size_t waking_chunks, bool followup)
             muse_state_set_level(0);
             call_view(MUSE_VOICE_VIEW_SPEAKING);
             muse_state_set_level(muse_audio_level(out, n));
-#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
-            apply_reply_gain(out, n, reply_gain);
-#endif
             muse_audio_write(out, n);
         }
     }
@@ -2677,6 +2660,63 @@ static void note_toggled(bool on)
 #endif
 }
 
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_K10_CARTESIA
+static bool test_current(uint32_t generation)
+{
+    (void)generation;
+    return atomic_load(&s_ttstest) && !atomic_load(&s_shutdown);
+}
+
+static void tts_test(void)
+{
+    set_mode(MUSE_MODE_THINKING);
+    muse_state_set_caption("TTS TEST");
+    static const char long_text[] =
+        "This is a long speech stability test. We will play a continuous passage to check network reception and speaker output. "
+        "Early one morning, Alex walked into a park with a backpack. Dew covered the leaves and birds sang in the trees. "
+        "Along the riverside path, an older gardener was watering flowers. Alex stopped to ask what they were called. "
+        "The gardener explained that plants need patience, sunlight, and careful attention to temperature and humidity. "
+        "Alex checked the readings on a small device and noticed how fresh the air felt that morning. "
+        "Near a bridge, a child was looking for a toy lost in the grass. Together they searched until they found it beside a stone. "
+        "The child said thank you, and Alex smiled before walking on to sit by the lake and listen to the wind in the trees. "
+        "Sometimes ordinary journeys become memorable because of small encounters like these. "
+        "The long speech test is now almost complete. If you heard the full passage without the device restarting, this playback test has finished.";
+    muse_tts_stream_t *stream = muse_tts_stream_open(atomic_load(&s_ttstest) == 2 ? long_text :
+        "Hello. This is the K10 streaming speech test.", 0, test_current);
+    static int16_t pcm[MUSE_AUDIO_CHUNK];
+    static const int16_t silence[MUSE_AUDIO_CHUNK];
+    size_t played = 0;
+    const char *error = stream ? "timeout" : "open";
+    int64_t started = esp_timer_get_time();
+    while (stream && test_current(0) && esp_timer_get_time() - started < 150000000LL) {
+        if (got_event(MUSE_PTT_DOWN)) { error = "cancelled"; break; }
+        if (!muse_settings_speaker_on() || !muse_settings_volume()) { error = "muted"; break; }
+        muse_tts_update_t update = muse_tts_stream_read(stream, pcm, MUSE_AUDIO_CHUNK);
+        if (update.frames) {
+            if (!played) set_mode(MUSE_MODE_SPEAKING);
+            if (muse_audio_write(pcm, update.frames) != ESP_OK) { error = "speaker"; break; }
+            played += update.frames;
+        } else if (played && !update.ended) {
+            if (muse_audio_write(silence, MUSE_AUDIO_CHUNK) != ESP_OK) { error = "speaker"; break; }
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        if (update.ended) {
+            error = update.failed ? muse_tts_last_error() : played ? NULL : "empty";
+            break;
+        }
+    }
+    muse_tts_stream_close(stream);
+    if (atomic_load(&s_shutdown)) error = "cancelled";
+    printf("\n@tts.test {\"ok\":%s,\"frames\":%u,\"error\":\"%s\"}\n", error ? "false" : "true",
+           (unsigned)played, error ? error : "");
+    fflush(stdout);
+    if (!atomic_load(&s_shutdown)) go_idle(error ? "TTS TEST FAILED" : "TTS TEST OK");
+    pre_reset();
+    atomic_store(&s_ttstest, 0);
+}
+#endif
+
 static void voice_task(void *arg)
 {
     bool pending_down = false;
@@ -2713,6 +2753,9 @@ static void voice_task(void *arg)
              * wake task applies playback off. */
             bool rest = asleep && battery && !s_chirp && !s_mp3test && !s_loopback && !client_playing() &&
                         !muse_wakeword_enabled();
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_K10_CARTESIA
+            if (atomic_load(&s_ttstest)) rest = false;
+#endif
 #if HOLD_NOTES
             /* A press goes first: send_held() leaves it queued and returns
              * without backing off, so retrying before it's read would spin. */
@@ -2743,6 +2786,17 @@ static void voice_task(void *arg)
                 muse_state_wait_awake(s_waiting ? HELD_POLL_MS : REST_BACKSTOP_MS);
                 continue;
             }
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_K10_CARTESIA
+            if (atomic_load(&s_ttstest) && !atomic_load(&s_shutdown)) {
+                claim_audio(true);
+                muse_wifi_power(MUSE_WIFI_FULL);
+                muse_wakeword_set_playback(true);
+                AT("TTS test");
+                tts_test();
+                muse_wakeword_set_playback(false);
+                continue;
+            }
+#endif
             if (s_chirp || s_mp3test || s_loopback) {
                 claim_audio(true);
             }
@@ -2951,9 +3005,8 @@ static void voice_task(void *arg)
                      * happy bounce, no hint. */
                     muse_state_make_happy();
                     go_idle("");
-#if CONFIG_MUSE_REALTIME_VOICE && !CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && \
-    !(CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_WAKEWORD_ENABLE)
-                /* Other boards retain tap-to-call beside holding for a note,
+#if CONFIG_MUSE_REALTIME_VOICE && !CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY
+                /* Retain tap-to-call beside holding for a note,
                  * for a press still of this input epoch (#311), over Wi-Fi. */
                 } else if (wifi_route && s_press_input_epoch == muse_input_call_epoch() &&
                            muse_voice_call_ready()) {
@@ -2962,13 +3015,7 @@ static void voice_task(void *arg)
                     pre_reset();
 #endif
                 } else {
-#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_LATEST_REPLY
-                    if (!atomic_load(&s_shutdown) && s_press_input_epoch == muse_input_call_epoch()) {
-                        muse_latest_reply_open();
-                    }
-#else
                     too_short("Hold to talk");   /* a tap of the talk key: a hint (#283) */
-#endif
                 }
                 continue;
             }
@@ -3085,9 +3132,8 @@ static void voice_task(void *arg)
                 go_idle("Microphone error, try again");   /* never a tap (#311) */
                 continue;
             }
-#if CONFIG_MUSE_REALTIME_VOICE && !CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && \
-    !(CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_WAKEWORD_ENABLE)
-            /* Other boards retain tap-to-call beside holding for a note, for
+#if CONFIG_MUSE_REALTIME_VOICE && !CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY
+            /* Retain tap-to-call beside holding for a note, for
              * a press still of this input epoch (#311). */
             if (s_press_input_epoch == muse_input_call_epoch() && muse_voice_call_ready()) {
                 run_call(false, 0, false);
@@ -3186,6 +3232,21 @@ void muse_voice_request_mp3test(void)
 {
     s_mp3test = true;
     muse_state_nudge();
+}
+
+bool muse_voice_request_ttstest(bool long_test)
+{
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_K10_CARTESIA
+    if (!s_voice_task || atomic_load(&s_shutdown) || !muse_tts_configured() || client_playing() ||
+        !muse_settings_speaker_on() || !muse_settings_volume() || muse_state_mode(NULL) != MUSE_MODE_IDLE) return false;
+    int expected = 0;
+    if (!atomic_compare_exchange_strong(&s_ttstest, &expected, long_test ? 2 : 1)) return false;
+    muse_state_nudge();
+    return true;
+#else
+    (void)long_test;
+    return false;
+#endif
 }
 
 bool muse_voice_resting(void)

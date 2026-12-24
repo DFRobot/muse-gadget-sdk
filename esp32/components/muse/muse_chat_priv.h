@@ -118,24 +118,37 @@ static inline size_t muse_chat_node_field(char *out, size_t cap, const char *nod
 
 /* A voice note is a POST /chat/stream body: the head (muse_note_head:
  * {"node_id":..., then NOTE_FIELDS), a base64 WAV, NOTE_TAIL. */
-#define MUSE_NOTE_FIELDS \
-    "\"message\":\"\",\"output_modality\":\"text\",\"device\":\"" MUSE_CHAT_SPOKEN_DEVICE "\"," \
+#define MUSE_NOTE_FIELDS_FOR(mode) \
+    "\"message\":\"\",\"output_modality\":\"" mode "\",\"device\":\"" MUSE_CHAT_SPOKEN_DEVICE "\"," \
     "\"items\":[{\"type\":\"file\"," \
     "\"mime_type\":\"audio/wav\",\"filename\":\"voice_note.wav\",\"data_base64\":\""
+#define MUSE_NOTE_FIELDS MUSE_NOTE_FIELDS_FOR("text")
+#define MUSE_VOICE_NOTE_FIELDS MUSE_NOTE_FIELDS_FOR("voice")
 #define MUSE_HATCH_NOTE_TAIL "\"}]}"
-#define MUSE_NOTE_HEAD_MAX (1 + 16 + MUSE_CHAT_NODE_MAX + sizeof(MUSE_NOTE_FIELDS))
+#define MUSE_NOTE_HEAD_MAX (1 + 16 + MUSE_CHAT_NODE_MAX + sizeof(MUSE_VOICE_NOTE_FIELDS))
 
 /* The note's head for node into out (cap >= MUSE_NOTE_HEAD_MAX); the
  * length, 0 if it doesn't fit. */
-static inline size_t muse_note_head(char *out, size_t cap, const char *node)
+static inline size_t muse_note_head_fields(char *out, size_t cap, const char *node, const char *fields, size_t size)
 {
     if (cap < MUSE_NOTE_HEAD_MAX) return 0;
     out[0] = '{';
     size_t n = muse_chat_node_field(out + 1, cap - 1, node);
     if (!n) return 0;
     n += 1;
-    memcpy(out + n, MUSE_NOTE_FIELDS, sizeof(MUSE_NOTE_FIELDS));
-    return n + sizeof(MUSE_NOTE_FIELDS) - 1;
+    if (size > cap - n) return 0;
+    memcpy(out + n, fields, size);
+    return n + size - 1;
+}
+
+static inline size_t muse_note_head(char *out, size_t cap, const char *node)
+{
+    return muse_note_head_fields(out, cap, node, MUSE_NOTE_FIELDS, sizeof(MUSE_NOTE_FIELDS));
+}
+
+static inline size_t muse_voice_note_head(char *out, size_t cap, const char *node)
+{
+    return muse_note_head_fields(out, cap, node, MUSE_VOICE_NOTE_FIELDS, sizeof(MUSE_VOICE_NOTE_FIELDS));
 }
 #define MUSE_HATCH_WAV_HEADER 44
 

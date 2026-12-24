@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "sdkconfig.h"
 #include "muse_audio.h"
 
 #include <math.h>
@@ -34,6 +35,11 @@
 #include "muse_mem.h"
 #include "muse_mirror_audio.h"
 #include "muse_settings.h"
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+#include <stdatomic.h>
+#include "muse_k10_volume.h"
+static _Atomic float s_speaker_gain;
+#endif
 #if CONFIG_MUSE_BOARD_WXM_WG1200
 #include "boards/board_wxm_wg1200.h"
 #endif
@@ -122,6 +128,10 @@ static bool codecs_reachable(void)
 static void apply_volume(int volume)
 {
     if (s_spk && codecs_reachable()) {
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+        atomic_store(&s_speaker_gain, k10_speaker_gain(volume));
+        volume = k10_codec_volume(volume);
+#endif
         esp_codec_dev_set_out_vol(s_spk, volume);
     }
 }
@@ -666,6 +676,13 @@ void muse_audio_write_end(void)
 }
 
 esp_err_t muse_audio_write_chained(const int16_t *mono, size_t frames)
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+{
+    return muse_audio_k10_write_reference(mono, frames, NULL);
+}
+
+esp_err_t muse_audio_k10_write_reference(const int16_t *mono, size_t frames, int16_t *reference)
+#endif
 {
     bool mirror_only = muse_mirror_audio_playback(mono, frames);
     if (muse_board->mic_init) {
@@ -682,9 +699,17 @@ esp_err_t muse_audio_write_chained(const int16_t *mono, size_t frames)
         bool mute = mirror_only || !muse_settings_speaker_on() || muse_motion_quiet();
         /* Pieces that stay in one DMA buffer, so a barge-in's clear knows where each went (muse_audio_tx.h). */
         size_t n = muse_audio_tx_note_begin(frames > MUSE_AUDIO_CHUNK ? MUSE_AUDIO_CHUNK : frames);
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+        const float gain = atomic_load(&s_speaker_gain);
+        mute |= gain == 0.0f;
+#endif
         for (size_t i = 0; i < n; i++) {
-            s_out_stereo[2 * i] = mute ? 0 : mono[i];
-            s_out_stereo[2 * i + 1] = mute ? 0 : mono[i];
+            int16_t sample = mute ? 0 : mono[i];
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+            sample = k10_speaker_sample(sample, gain);
+            if (reference) *reference++ = sample;
+#endif
+            s_out_stereo[2 * i] = s_out_stereo[2 * i + 1] = sample;
         }
         if (esp_codec_dev_write(s_spk, s_out_stereo, n * CHANNELS * sizeof(int16_t)) != ESP_CODEC_DEV_OK) {
             return ESP_FAIL;

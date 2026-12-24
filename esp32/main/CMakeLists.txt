@@ -62,6 +62,10 @@ if(CONFIG_GADGET_SDK_TOKEN_CONSOLE)
     list(APPEND GADGET_SRCS "sdk_token_console.c")
 endif()
 
+if(CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10)
+    list(APPEND GADGET_SRCS "credentials/sdk_credentials.c" "credentials/tts_credentials.c")
+endif()
+
 set(GADGET_REQUIRES
     nvs_flash
     network_proxy

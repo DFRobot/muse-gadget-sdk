@@ -89,6 +89,9 @@ void muse_voice_request_loopback(void);
 /* Bench test: decodes and plays a built-in MP3 reply. */
 void muse_voice_request_mp3test(void);
 
+/* K10 USB diagnostic: true means queued, not spoken. */
+bool muse_voice_request_ttstest(bool long_test);
+
 /*
  * A musegadgets client's assistant_state (mg_assistant_state_t), for the
  * face after a BLE turn; idle when it disconnects. Any task.

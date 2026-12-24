@@ -29,18 +29,18 @@ pairing, Wi-Fi, voice-input, reply-caption and menu flows.
 
 - Phone pairing and Wi-Fi through the Muse app.
 - Animated display and text replies.
-- Hold A for a voice note, tap A to read the latest reply, or enable **Wake word** and say “Hey Muse” for a hands-free Wi-Fi call.
+- Hold A for a voice note, tap A to start or end a call, or enable **Wake word** and say “Hey Muse” for a hands-free Wi-Fi call.
 - ES7243E microphone and NS4168 speaker drivers using the existing audio path.
 - Three RGB LEDs for setup, connection, recording, thinking and errors.
 
 
 ## What changed in K10 Full?
 
-This guide uses the K10 board profile **plus the wake-word overlay**. The board profile alone enables real-time voice but omits wake-word support and changes the short-press action. The table compares this build with the [previous Full guide at `1a5e75d`](https://github.com/DFRobot/muse-gadget-sdk/blob/1a5e75d9188b2f486c01c4b0fee9510c9a3304d5/esp32/devices/dfrobot-unihiker-k10.md).
+This guide uses the K10 board profile **plus the wake-word overlay**. The board profile alone enables real-time voice but omits wake-word support. The table compares this build with the [previous Full guide at `1a5e75d`](https://github.com/DFRobot/muse-gadget-sdk/blob/1a5e75d9188b2f486c01c4b0fee9510c9a3304d5/esp32/devices/dfrobot-unihiker-k10.md).
 
 | Task | Full at `1a5e75d` | Full with wake word |
 |---|---|---|
-| Talk to Muse | Hold A to record and release to send a voice note. | Hold A for a note or say “Hey Muse” with **Wake word** on. Press A to hang up. |
+| Talk to Muse | Hold A to record and release to send a voice note. | Tap A to call, hold A for a note or say “Hey Muse” with **Wake word** on. Press A to hang up. |
 | Get a reminder | High humidity triggers a message to Muse. | Enable **Light care** and set **Low light lux**. After three seconds below the threshold, K10 asks Muse for a spoken check-in. |
 | Answer a reminder | Send a new voice note. | When the spoken check-in finishes, K10 starts a call without a second greeting. The call ends if no speech is detected within 30 seconds of connection. |
 | Control a desk lamp | No dedicated P0 lamp commands. | Ask during a live call to turn the lamp on or off. Muse can also query the output state. |
@@ -59,12 +59,11 @@ Use ESP-IDF v6.0.3 and run commands from `esp32/`. The included USB data cable
 connects to the ESP32-S3's native USB Serial/JTAG (`303a:1001`). Several ESP32
 boards share that ID; verify the board and port before flashing.
 
-Start with a fresh build directory. Use the same wake-word configuration for setup, build and flash. After configuration, check `build-muse-dfrobot-unihiker-k10-wakeword/sdkconfig` for all three settings:
+Start with a fresh build directory. Use the same wake-word configuration for setup, build and flash. After configuration, check `build-muse-dfrobot-unihiker-k10-wakeword/sdkconfig` for both settings:
 
 ```ini
 CONFIG_MUSE_REALTIME_VOICE=y
 CONFIG_MUSE_WAKEWORD_ENABLE=y
-CONFIG_MUSE_LATEST_REPLY=y
 ```
 
 If **Wake word** is missing, check the build configuration before troubleshooting pairing. The Bluetooth audio server is off in this build; calls use Wi-Fi.
@@ -97,6 +96,18 @@ A Token set this way is embedded in the application binary. Keep it out of
 board overlays and commits, and keep binaries containing your personal Token
 private. A build without a Token compiles with a warning and needs one sent
 over serial before it can pair.
+
+For a build without a Token, K10 shows **USB / Set SDK Token first.**
+After flashing, open the [Muse Gadget Web Flasher](https://meta.github.io/muse-gadget-sdk/)
+in desktop Chrome or Edge. Enter your SDK Token, skip **Connect & install**,
+expand **Already installed?** and choose **Send token to gadget**. Select
+the K10 port. The board restarts after accepting the token. Pair and set up
+Wi-Fi in the Muse app. Restart to leave manual **USB mode**.
+
+With playback enabled and no custom speech key saved, K10 requests Muse
+audio for voice notes. Captions remain available if audio is missing.
+Playback of every message in a multi-message reply is still under test.
+Live calls use Muse audio directly. Never share a configured flash dump.
 
 ### 2. Build
 
@@ -134,12 +145,21 @@ Enable Developer mode in the Muse phone app, add K10, press A to confirm pairing
 | Action | Controls |
 |---|---|
 | Send a voice note | From the awake home screen, hold A while speaking and release to send. |
-| Read the latest reply | Tap A on the home screen. In the reply viewer, press B to scroll and A to go back. |
-| Change settings | Press B to open the menu, then B to move through the items. Press A to change the selected setting. Select **Close menu** to exit. |
+| Start or end a call | Tap A on the awake home screen. Press A again to hang up. Works with **Wake word** on or off. |
+| Change settings | Press B to open the menu. Tap A to move up or B to move down. Hold A for the previous value or B for the next value. The action fires once at 600 ms, without waiting for release. For actions, hold B to select or hold A to go back. |
+| Turn pages | Each fixed page holds up to five items. Tap B after the last item to select the first item on the next page. Tap A at the top to go back to the previous page’s last item. |
+| Set playback volume | **Volume** controls speech and notification sounds together. 0–50% maps to the original 0–100% range. Above 50%, base volume stays at maximum and only the boost increases, up to +18 dB; microphone sensitivity is separate. |
+| Leave settings | Press A and B together from any menu page, including the reset confirmation. In active USB setup, restart to exit. |
 | Start a hands-free call | Set **Wake word** to **On**, exit the menu and say “Hey Muse”. Wait for the call to connect, then speak without holding A. |
 | End a hands-free call | Press A during the call. |
 
-**Call greeting** controls the opening greeting; it does not start a call. **Echo cancel** controls echo cancellation. Turning **Wake word** off stops wake-word listening; it does not turn a short press of A into a call button.
+**Call greeting** controls the opening greeting; it does not start a call. Wi-Fi and hands-free echo cancellation are enabled at startup. Turning **Wake word** off stops wake-word listening; tap A to start a call even when listening is off.
+
+The three menu pages are:
+
+- **Settings**: Volume, Mic gain, Wake word, Call greeting, Auto-sleep.
+- **Features**: Light care, Low light lux (50, 100, 200, 300, 500, 1000 or 2000 lux), Phone setup, USB mode.
+- **System**: Status, Reset pairing (forgets Wi-Fi and pairing after confirmation), Screen off.
 
 For a low-light check-in, set **Low light lux** and turn **Light care** on. This allows K10 to start a follow-up call with the microphone active after the spoken check-in. See [Try the desk lamp](#try-the-desk-lamp) for relay control and how to rearm the reminder.
 
@@ -161,6 +181,4 @@ breathing red for errors.
 
 BOOT/GPIO0 is an I2S clock, so use A for talking. Backlight control is on/off;
 brightness percentages do not provide PWM dimming. Screen sleep can be woken
-by A/B. Power Off enters deep sleep; press BOOT on the back (or RESET) to
-turn it back on. There is no
-battery gauge.
+by A/B. There is no battery gauge.

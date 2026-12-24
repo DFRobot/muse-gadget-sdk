@@ -122,19 +122,6 @@ static void save_u8(const char *key, uint8_t v)
     nvs_commit(s_nvs);
 }
 
-#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
-static atomic_uchar s_reply_gain = MUSE_REPLY_GAIN_COUNT - 1;
-
-unsigned muse_settings_reply_gain(void) { return atomic_load(&s_reply_gain); }
-
-void muse_settings_set_reply_gain(unsigned preset)
-{
-    if (preset >= MUSE_REPLY_GAIN_COUNT || preset == muse_settings_reply_gain()) return;
-    atomic_store(&s_reply_gain, preset);
-    save_u8("reply_gain", preset);
-}
-#endif
-
 static void save_str(const char *key, const char *v)
 {
     nvs_set_str(s_nvs, key, v);
@@ -202,17 +189,14 @@ esp_err_t muse_settings_init(void)
         s.speaker_on = b;
     }
     load_u8("mic_gain", &s.mic_gain);
-#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
-    if (nvs_get_u8(s_nvs, "reply_gain", &b) == ESP_OK && b < MUSE_REPLY_GAIN_COUNT)
-        atomic_store(&s_reply_gain, b);
-#endif
 #if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_REALTIME_VOICE
     if (nvs_get_u8(s_nvs, "light_care", &b) == ESP_OK) atomic_store(&s_light_care, b != 0);
     uint16_t lux;
     if (nvs_get_u16(s_nvs, "light_lux", &lux) == ESP_OK && lux >= 10 && lux <= 2000)
         atomic_store(&s_light_lux, lux);
     if (nvs_get_u8(s_nvs, "call_greeting", &b) == ESP_OK) atomic_store(&s_call_greeting, b != 0);
-    if (nvs_get_u8(s_nvs, "call_aec", &b) == ESP_OK) atomic_store(&s_call_aec, b != 0);
+    /* No K10 menu switch: an old saved Off must not disable future calls. */
+    atomic_store(&s_call_aec, true);
 #endif
 #if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
     if (nvs_get_u8(s_nvs, "voice_notes", &b) == ESP_OK) {
@@ -235,9 +219,13 @@ esp_err_t muse_settings_init(void)
         s.developer = b != 0;
     }
     load_text_size();
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+    s.wifi_on = true;   /* Ignore legacy Off; the K10 menu no longer has a switch. */
+#else
     if (nvs_get_u8(s_nvs, "wifi_on", &b) == ESP_OK) {
         s.wifi_on = b;
     }
+#endif
     if (nvs_get_u8(s_nvs, "ble_on", &b) == ESP_OK) {
         s.ble_on = b;
     }
@@ -560,6 +548,14 @@ void muse_settings_set_volume_by(int pct, muse_vol_by_t by)
 {
     end_bench_volume();
     s.volume = clampi(pct, 0, 100);
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+    /* One local control. Compare with the restored, not the bench, switch.
+     * Commit both keys together and report the final state once. */
+    if (by == MUSE_VOL_BY_DEVICE && s.speaker_on != (s.volume > 0)) {
+        s.speaker_on = s.volume > 0;
+        nvs_set_u8(s_nvs, "speaker", s.speaker_on);
+    }
+#endif
     save_u8("volume", s.volume);
     count_change(by);
     notify(MUSE_SETTING_VOLUME);

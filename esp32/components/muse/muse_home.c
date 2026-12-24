@@ -1178,6 +1178,11 @@ void muse_home_tick(const muse_home_state_t *st)
     /* No SDK token keeps the Muse identity and
      * says so here until one is stored (the app can't finish setup without it). */
     bool no_sdk_token = !muse_link_sdk_token();
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+    const char *setup_hint = "USB: Set SDK token";
+#else
+    const char *setup_hint = "SDK token needed";
+#endif
     /* Locked, no reply text on the screen; low battery and the
      * rest of the captions still show. */
     if (s_caption[0] && lv_tick_diff(now, s_caption_at) < CAPTION_SHOW_MS && !(s_locked && s_caption_turn)) {
@@ -1188,7 +1193,7 @@ void muse_home_tick(const muse_home_state_t *st)
     } else if (st->link) {
         line = st->link;
     } else if (no_sdk_token) {
-        line = "SDK token needed";
+        line = setup_hint;
         color = COLOR_TEXT;
     } else {
         if (synced) {
@@ -1213,7 +1218,7 @@ void muse_home_tick(const muse_home_state_t *st)
         if (!strncmp(name, "MuseGadget-", 11)) name += 11;
     }
     set_label(s_name, name);
-    set_label(s_state, st->token ? "" : no_sdk_token ? "SDK token needed" : "Open Muse app");   /* keyed on the stored token, not the clock */
+    set_label(s_state, st->token ? "" : no_sdk_token ? setup_hint : "Open Muse app");   /* keyed on the stored token, not the clock */
 
     if (s_spk) {
         static int shown = -1;

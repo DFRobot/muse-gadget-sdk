@@ -450,16 +450,17 @@ class CareVoiceSeam(unittest.TestCase):
         self.assertIn('return i >= 0 && care_row_ours(s_turn.msgs[i]);', ours)
         ack = body_of(self.source, 'static bool care_ack_id(const char *parent)')
         self.assertIn('s_turn.acked && is_user_id(parent)', ack)
+        self.assertIn('return s_turn.care || s_turn.native_note;', body_of(self.source, 'static bool native_reply(void)'))
         ids = body_of(self.source, 'static bool is_user_id(const char *id)')
         for k in (0, 1):
             self.assertIn(f'!strcmp(id, s_turn.user_ids[{k}])', ids)
         bind = body_of(self.source, 'static int bind_msg(const char *id, cJSON *payload)')
-        self.assertIn('if (s_turn.care && s_turn.acked && parent && parent[0] && !care_ours(parent) && find_msg(parent) < 0) {', bind)
+        self.assertIn('if (native_reply() && s_turn.acked && parent && parent[0] && !care_ours(parent) && find_msg(parent) < 0) {', bind)
         self.assertIn('muse_chat_reject(&s_turn.rejected, id);', bind)
         self.assertIn('m.held = true;', bind)
         # A row held before the ack is taken as its own once the ack proves it.
         adopt = body_of(self.source, 'static void care_adopt(void)')
-        self.assertIn('if (m.done && m.len && m.tts == TTS_NONE) {', adopt)
+        self.assertIn('if (m.done && (m.len || s_turn.native_note) && m.tts == TTS_NONE) {', adopt)
         self.assertIn('m.tts = TTS_QUEUED;', adopt)
 
     def test_a_held_row_takes_a_parent_that_arrives_later(self):
@@ -508,10 +509,12 @@ class CareVoiceSeam(unittest.TestCase):
         end = body_of(self.source, 'static void tts_end(stream_t *s, bool ok)')
         self.assertLess(end.index('const int status = s->status;'), end.index('close_stream(s);'))
         self.assertIn('if (!ok && status == 404 && !s_turn.tts_retried) {', end)
+        failure = body_of(self.source, 'static void native_audio_failed(const char *why)')
+        self.assertRegex(failure, r'if \(!s_turn.native_note\) \{\s*turn_fail\(why\);\s*return;')
         self.assertEqual(end.count('care_tts_open(true)'), 1)
         # Anything else that fails says so, and the stream's end lets decode()
         # drain it rather than claiming the reply is finished here.
-        self.assertIn('turn_fail("NO VOICE FROM MUSE");', end)
+        self.assertIn('native_audio_failed("NO VOICE FROM MUSE");', end)
         self.assertIn('s_turn.mp3_ended = true;', end)
 
     def test_a_refused_audio_stream_never_reaches_the_decoder(self):
@@ -534,14 +537,14 @@ class CareVoiceSeam(unittest.TestCase):
                       body_of(self.source, 'static stream_t *find_stream(int64_t id)'))
         self.assertIn('s->kind = K_NONE;', body_of(self.source, 'static void close_stream(stream_t *s)'))
         data = body_of(self.source, 'static void stream_data(stream_t *s, ConstByteSpan data)')
-        self.assertIn('if (s->msg == s_turn.tts_msg) {', data)
+        self.assertIn('if (s->msg == s_turn.tts_msg && s->status >= 200 && s->status < 300) {', data)
 
     def test_an_empty_stream_fails_on_the_frames_it_decoded(self):
         decode = body_of(self.source, 'static void decode(void)')
-        self.assertIn('if (s_turn.care && !s_turn.tts_frames) {', decode)
+        self.assertIn('if (native_reply() && !s_turn.tts_frames) {', decode)
         # Received bytes, counted before the buffer may clamp them, name the case.
         self.assertIn('care: reply %s carried no speech (%u bytes)', decode)
-        self.assertIn('turn_fail("NO VOICE FROM MUSE");', decode)
+        self.assertIn('native_audio_failed("NO VOICE FROM MUSE");', decode)
         # The buffer may already be drained when the check runs, so its length
         # alone cannot say whether a reply was spoken.
         self.assertNotIn('!s_turn.mp3_len && !s_turn.mp3_len', decode)
@@ -550,7 +553,7 @@ class CareVoiceSeam(unittest.TestCase):
 
     def test_the_turn_is_bounded_in_time(self):
         self.assertIn('#define CARE_DEADLINE_US (45 * 1000000LL)', self.source)
-        self.assertIn('s_turn.care && complete && !care_any_proven()', self.source)
+        self.assertIn('native_reply() && complete && !care_any_proven()', self.source)
         check = body_of(self.source, 'static void check_turn(void)')
         # No first row, or audio that stopped arriving: both are failures.
         self.assertIn('t - s_turn.chat_us > CARE_DEADLINE_US', check)
@@ -560,7 +563,7 @@ class CareVoiceSeam(unittest.TestCase):
         # The deadline holds with no ack too: it counts from the send, not from
         # an acknowledgement that may never come.
         tail = check[check.index('if (!s_turn.nmsgs) {'):]
-        self.assertIn('if (s_turn.care && t - s_turn.chat_us > CARE_DEADLINE_US) {', tail)
+        self.assertIn('if (native_reply() && t - s_turn.chat_us > CARE_DEADLINE_US) {', tail)
         self.assertNotIn('acked', tail[:tail.index('CARE_DEADLINE_US')])
 
     def test_the_session_has_no_player_of_its_own(self):

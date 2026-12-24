@@ -351,7 +351,7 @@ serial logs because its vendor LED ring is not a Muse status indicator.
 | Deotaland RoRoLee | UI, BOOT push-to-talk, VOL-/VOL+ menu, images | `tools/muse/board.sh build rorolee` |
 | Waveshare ESP32-S3-Touch-LCD-3.5 | Status on screen, images | `tools/board.sh waveshare-s3-lcd-35 build` |
 | Waveshare ESP32-S3-Touch-LCD-3.5 (UI) | UI, touch, BOOT push-to-talk, settings, images | `tools/muse/board.sh build s3lcd35` |
-| DFRobot UNIHIKER K10 | Hold A for a note, tap A for the latest reply, B for settings, Hey Muse for Wi-Fi calls | [K10 setup](devices/dfrobot-unihiker-k10.md), `MUSE_WAKEWORD=1 tools/muse/board.sh build k10` |
+| DFRobot UNIHIKER K10 | Tap A to start or end a call, hold A for a note, B for settings, optional Hey Muse wake word | [K10 setup](devices/dfrobot-unihiker-k10.md), `MUSE_WAKEWORD=1 tools/muse/board.sh build k10` |
 | WeatherXM WG1200 | 4" 480×480 touch UI, text replies, buzzer, BMP390 + SX1262 LoRa weather sensors, images, dual-boot | [WG1200 setup](devices/wxm-wg1200.md), `tools/muse/board.sh build wg1200` |
 | OpenGND S1 | UI, touch, knob push-to-talk, volume crown, battery | `tools/muse/board.sh build opengnd-sku01` |
 

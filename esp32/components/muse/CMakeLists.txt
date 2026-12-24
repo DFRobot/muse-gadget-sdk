@@ -227,6 +227,7 @@ if(CONFIG_MUSE_ENABLED)
         endif()
     elseif(CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10)
         list(APPEND srcs "boards/board_dfrobot_unihiker_k10.c"
+            "tts/tts_stream.cpp"
             "sensors/k10_sensors.c"
             "sensors/events/muse_event_sender.c"
             "sensors/k10_catalog.c"
@@ -402,7 +403,7 @@ set(muse_priv_requires
 if(IDF_TARGET STREQUAL "esp32s3")
     list(APPEND muse_priv_requires esp_driver_touch_sens)
 endif()
-list(APPEND muse_priv_requires camera)
+list(APPEND muse_priv_requires camera tcp_transport)
 # The P4 camera's JPEG encoder; Kconfig is not loaded yet when requirements expand.
 if(IDF_TARGET STREQUAL "esp32p4")
     list(APPEND muse_priv_requires esp_driver_jpeg)

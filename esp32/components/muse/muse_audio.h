@@ -67,11 +67,16 @@ esp_err_t muse_audio_read(int16_t *mono, size_t frames);
  * all of them, on the voice task). */
 esp_err_t muse_audio_write(const int16_t *mono, size_t frames);
 /* The same for samples that already went through the board's chain or
- * never should: written as they are. The musegadgets player runs its own
+ * never should: only output volume applies (including K10 boost, which
+ * stays out of the rewind buffer). The musegadgets player runs its own
  * chain instance, so a barge-in's clear hands its rewind back post-chain
  * (muse_audio_speaker_clear). The same as muse_audio_write on a board
  * without the chain. */
 esp_err_t muse_audio_write_chained(const int16_t *mono, size_t frames);
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+/* Call gate and AEC need the samples after boost, before codec volume. */
+esp_err_t muse_audio_k10_write_reference(const int16_t *mono, size_t frames, int16_t *reference);
+#endif
 /* A sound is over: on a board with the chain, the last 2 ms its look-ahead
  * still holds play now (a sound followed by silence would lose them); does
  * nothing elsewhere. */

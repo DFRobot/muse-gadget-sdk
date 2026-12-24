@@ -76,6 +76,9 @@
 #include "muse_home.h"
 #endif
 #include "muse_menu.h"
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+#include "usb/usb_mode.h"
+#endif
 #if CONFIG_MUSE_MIRROR
 #include "muse_mirror.h"
 #endif
@@ -627,9 +630,39 @@ static void aux_button(bool pressed, bool edge)
 #endif
 }
 
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+/* Only a press begun inside the menu arms a gesture. Consume it once at
+ * the threshold, or on release if the edge arrived before the next poll. */
+#define K10_MENU_HOLD_US 600000
+static int64_t s_menu_a, s_menu_b;
+
+static void menu_gesture(int64_t *start, bool released, muse_menu_key_t tap, muse_menu_key_t hold)
+{
+    if (!*start) return;
+    if (!muse_menu_is_open() || muse_state_asleep() || muse_usb_mode_enabled()) {
+        *start = 0;
+        return;
+    }
+    bool held = esp_timer_get_time() - *start >= K10_MENU_HOLD_US;
+    if (!held && !released) return;
+    *start = 0;
+    muse_state_poke();
+    muse_menu_key(held ? hold : tap);
+}
+
+static void menu_hold_tick(void)
+{
+    menu_gesture(&s_menu_a, false, MUSE_MENU_UP, MUSE_MENU_LEFT);
+    menu_gesture(&s_menu_b, false, MUSE_MENU_DOWN, MUSE_MENU_SELECT);
+}
+#endif
+
 /* No touch: the aux button opens the menu and steps down it; any press wakes. */
 static void menu_button(bool pressed, bool edge)
 {
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+    if (edge && !pressed) menu_gesture(&s_menu_b, true, MUSE_MENU_DOWN, MUSE_MENU_SELECT);
+#endif
     if (!edge || !pressed) {
         return;
     }
@@ -637,8 +670,11 @@ static void menu_button(bool pressed, bool edge)
         set_asleep(false, muse_board->aux_button);
     } else if (!s_talk_down && !NOTE_TOGGLED()) {
         muse_state_poke();
-#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_LATEST_REPLY
-        if (!muse_voice_in_call() && muse_latest_reply_key(false)) return;
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+        if (muse_menu_is_open()) {
+            s_menu_b = esp_timer_get_time();
+            return;
+        }
 #endif
         muse_menu_key(MUSE_MENU_DOWN);
     }
@@ -740,6 +776,9 @@ static void talk_input(unsigned ev)
         if (talk_down) {
             post(MUSE_PTT_UP, false);
         }
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+        menu_gesture(&s_menu_a, true, MUSE_MENU_UP, MUSE_MENU_LEFT);
+#endif
         talk_down = swallow = false;
         released = false;
     }
@@ -773,13 +812,12 @@ static void talk_input(unsigned ev)
             }
         } else if (muse_menu_is_open()) {
             muse_state_poke();
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+            s_menu_a = esp_timer_get_time();
+#else
             if (!muse_board->keyboard) muse_menu_key(MUSE_MENU_SELECT);
-            swallow = true;
-#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10 && CONFIG_MUSE_LATEST_REPLY
-        } else if (!muse_voice_in_call() && muse_latest_reply_key(true)) {
-            muse_state_poke();
-            swallow = true;
 #endif
+            swallow = true;
         } else if (voice) {
             post(MUSE_PTT_DOWN, false);
             talk_down = true;
@@ -792,6 +830,9 @@ static void talk_input(unsigned ev)
         if (talk_down) {
             post(MUSE_PTT_UP, false);
         }
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+        menu_gesture(&s_menu_a, true, MUSE_MENU_UP, MUSE_MENU_LEFT);
+#endif
         talk_down = swallow = false;
     }
     s_talk_down = talk_down;
@@ -972,6 +1013,12 @@ static void watcher_buttons(unsigned ev)
 /* A pairing prompt wakes the screen and keeps it on; otherwise idle sleeps. */
 static void check_sleep(void)
 {
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+    if (muse_usb_mode_enabled()) {
+        if (muse_state_asleep()) set_asleep(false, "USB configuration");
+        return;
+    }
+#endif
     muse_ble_status_t ble;
     muse_ble_status(&ble);
     bool confirm = muse_link_state() == MUSE_LINK_CONFIRM;
@@ -1368,12 +1415,19 @@ static unsigned talk_key_filter(unsigned ev)
         } else if (muse_state_asleep()) {
             set_asleep(false, muse_board->talk_button);
         } else if (muse_menu_is_open()) {
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+            s_menu_a = esp_timer_get_time();
+#else
             if (!muse_board->keyboard) muse_menu_key(MUSE_MENU_SELECT);
+#endif
         } else if (muse_state_mode(NULL) == MUSE_MODE_IDLE) {
             muse_state_set_caption("Hold the screen to talk");
         }
     }
     if (ev & MUSE_BTN_TALK_RELEASE) {
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+        menu_gesture(&s_menu_a, true, MUSE_MENU_UP, MUSE_MENU_LEFT);
+#endif
         s_talk_released_us = esp_timer_get_time();   /* after this event's press */
     }
     return ev & ~(MUSE_BTN_TALK_PRESS | MUSE_BTN_TALK_RELEASE);
@@ -1614,6 +1668,41 @@ static unsigned update_prompt_press(unsigned phys)
     return phys;
 }
 
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+/* Only board edges count. The B that opened the menu (or a key already
+ * used for a long press) has no armed gesture and cannot join a chord. */
+static unsigned menu_exit_chord(unsigned own, bool usb_locked)
+{
+    static bool a, b, draining;
+    if (usb_locked) {
+        a = b = draining = false;
+        return 0;
+    }
+    const bool was_a = a, was_b = b;
+    if (own & MUSE_BTN_TALK_PRESS) a = true;
+    if (own & MUSE_BTN_AUX_PRESS) b = true;
+    if (own & MUSE_BTN_TALK_RELEASE) a = false;
+    if (own & MUSE_BTN_AUX_RELEASE) b = false;
+    if (draining) {
+        draining = a || b;
+        return 0;
+    }
+    const int64_t first = was_a ? s_menu_a : s_menu_b;
+    if (a && b && (!was_a || !was_b) &&
+        ((!was_a && !was_b) || (first && esp_timer_get_time() - first < K10_MENU_HOLD_US)) &&
+        !s_talk_down && !NOTE_TOGGLED() && muse_menu_is_open() && !muse_state_asleep()) {
+        draining = true;
+        s_menu_a = s_menu_b = 0;
+        muse_state_poke();
+        muse_menu_key(MUSE_MENU_EXIT);
+        /* Balance only the first press already dispatched to talk_input
+        * (swallow) or aux_key (aux_down), with its gesture disarmed. */
+        return was_a ? MUSE_BTN_TALK_RELEASE : was_b ? MUSE_BTN_AUX_RELEASE : 0;
+    }
+    return own;
+}
+#endif
+
 static void input_task(void *arg)
 {
     (void)arg;
@@ -1629,6 +1718,12 @@ static void input_task(void *arg)
         }
 #endif
         unsigned own = muse_board->poll_buttons();
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+        /* Consume hardware edges before update/pairing prompts as well. */
+        bool usb_locked = muse_usb_mode_enabled();
+        if (usb_locked) s_menu_a = s_menu_b = 0;
+        own = menu_exit_chord(own, usb_locked);
+#endif
         bool injected_aux = false;
         update_wake_take();               /* an update asks: the screen up (the keypad first if locked) */
         own = update_prompt_press(own);   /* a press on the update's prompt confirms the update, only that */
@@ -1636,6 +1731,9 @@ static void input_task(void *arg)
             muse_input_press(MUSE_PRESS_KEY);   /* the talk key's own press (never the bench's below) */
         }
         unsigned keys = own | bench_talk();
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+        if (usb_locked) keys = 0;
+#endif
         /* Where each talk press went down (s_down_seq): a key's here, at its edge; a hold on the face, and a
          * touch's, at its touch-down. */
         s_down_seq = (keys & MUSE_BTN_TALK_HELD) ? atomic_load(&s_touch_down_seq) : muse_link_prompt_seq();
@@ -1669,6 +1767,9 @@ static void input_task(void *arg)
         /* A user's key press or touch (the bench's too): link modes sleep ->
          * ready, a talk press active, before any filter below
          * takes the press for itself (a vibration test, the video view). */
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+        if (usb_locked) ev = 0;   /* includes injected events */
+#endif
         link_user_keys(ev);
         if (atomic_exchange(&s_user_touch, false)) {
             link_user("touch");
@@ -1770,6 +1871,9 @@ static void input_task(void *arg)
         if (!aux_edge) {
             aux_key(aux_down, false, false);
         }
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+        menu_hold_tick();
+#endif
 
         muse_wdt_feed(MUSE_WDT_MUSE_INPUT);   /* the gadget watchdog (muse_wdt.h) */
         if (s_power_off_armed && (int32_t)(xTaskGetTickCount() - s_power_off_at) >= 0) {
@@ -1839,7 +1943,13 @@ static bool read_line(char *buf, size_t cap)
     size_t len = 0;
     bool whole = true;
     uint8_t c;
-    while (muse_console_getc(&c) && c != '\n') {
+    for (;;) {
+        if (!muse_console_getc(&c)) {
+            whole = false;
+            break;
+        }
+        if (c == '\n') break;
+        if (!c) whole = false;
         if (c == '\r') {
             continue;
         }
@@ -3132,6 +3242,9 @@ static void serial_task(void *arg)
         if (!muse_console_getc(&c)) {
             continue;
         }
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+        if (c != '>' && muse_usb_mode_enabled()) continue;
+#endif
         if (c == 'm') {
             muse_voice_request_mp3test();
         } else if (c == 'a' || c == 's') {
@@ -3149,6 +3262,12 @@ static void serial_task(void *arg)
             char *line = heap_caps_malloc(SERIAL_LINE, MUSE_BIG_CAPS);
             char none[1];   /* no room: the line is read and dropped */
             bool whole = read_line(line ? line : none, line ? SERIAL_LINE : sizeof(none));
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+            /* Credential writes belong to the wired task, never the shared BLE parser. */
+            if (line && !strncmp(line, "sdk.config=", sizeof("sdk.config=") - 1)) {
+                if (whole) muse_usb_command(line);
+            } else
+#endif
             if (line && whole && muse_local_press_console(line)) {
                 /* update.arm: the wired console's own word, an update with no press (never the Nordic UART's) */
             } else if (line && !console_command(line, whole)) {
