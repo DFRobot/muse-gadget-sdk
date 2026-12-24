@@ -3255,6 +3255,9 @@ static void update_chrome(float now)
 #if LV_USE_SNAPSHOT
     if (!paired && s_bench_demo) shown = "MuseGadget-DEMO";
 #endif
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+    if (!muse_link_sdk_token()) shown = "Set SDK Token first.";
+#endif
     if (name_cw > 0 && (int)strlen(shown) * name_cw > (muse_board->rim_controls ? 280 : s_w)) {
         const char *tail = strrchr(shown, '-');
         if (tail && tail[1]) {
@@ -3589,6 +3592,10 @@ static void update_status(muse_mode_t mode, float now)
     }
 #endif
 
+#if CONFIG_MUSE_BOARD_DFROBOT_UNIHIKER_K10
+    /* A token is required before pairing, even when Wi-Fi is not set up. */
+    if (!muse_link_sdk_token()) name = "USB";
+#endif
     if (name != s_shown_name) {
         const char *shown = muse_lang_status(name);
         /* The state in the UI font (Montserrat 20), the compact layout in its 8 px cell. */
